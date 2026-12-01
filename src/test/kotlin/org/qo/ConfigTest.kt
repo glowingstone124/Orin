@@ -55,4 +55,37 @@ class ConfigTest {
 		assertEquals("github-push-summary", cfg.pipelines.single().actions.first())
 		assertEquals("manual-secret", cfg.pipelines.single().manualToken)
 	}
+
+	@Test
+	fun `auth and webui config parse from toml`() {
+		val cfg = Toml.decodeFromString<Config.Cfg>(
+			"""
+				[Webhook]
+				enabled = true
+				endpoint = "127.0.0.1"
+				port = 9912
+				githubSecret = "github-secret"
+
+				[Auth]
+				casEnabled = true
+				qapiBaseUrl = "https://api.qoriginal.vip"
+				allowedUids = [1294915648, 10002]
+				allowedUsernames = ["Glowingstone"]
+				allowInstanceTokenFallback = false
+				cacheTtlSeconds = 30
+
+				[WebUI]
+				allowedOrigins = ["https://orin.qoriginal.vip"]
+				allowAnyOrigin = false
+			""".trimIndent()
+		)
+
+		assertEquals(true, cfg.auth.casEnabled)
+		assertEquals(listOf(1294915648L, 10002L), cfg.auth.allowedUids)
+		assertEquals(listOf("Glowingstone"), cfg.auth.allowedUsernames)
+		assertEquals(false, cfg.auth.allowInstanceTokenFallback)
+		assertEquals(30L, cfg.auth.cacheTtlSeconds)
+		assertEquals(listOf("https://orin.qoriginal.vip"), cfg.webUi.allowedOrigins)
+		assertEquals(false, cfg.webUi.allowAnyOrigin)
+	}
 }

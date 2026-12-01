@@ -49,25 +49,55 @@ returns HTTP `429`.
   - `GET /remote/jobs/{jobId}/artifacts/{artifactName}` downloads published binary artifacts.
   - KTS API exposes `orin.remote("NodeB")`, `job.await()`, `job.downloadArtifact(...)`, and `orin.publishArtifact(...)`.
 
-- WebUI Console:
-  - Accessible directly at `http://localhost:9912/` (Single Page Application console).
-  - WebUI source is integrated as a git submodule in `webui/` (from `https://github.com/glowingstone124/Orin-WebUI`).
-  - REST endpoints under `/api/`: `/api/status`, `/api/pipelines`, `/api/jobs`, `/api/cluster/nodes`.
+- WebUI Console & Serverless Mode:
+  - `Orin-WebUI` can be deployed independently as a serverless SPA (for example `https://orin.qoriginal.vip`) connecting over HTTPS (such as an internal DNS-01 TLS reverse proxy) to each Orin instance.
+  - REST endpoints under `/api/`: `/api/auth/info`, `/api/auth/me`, `/api/status`, `/api/pipelines`, `/api/jobs`, `/api/jobs/{jobId}/artifacts/{artifactName}`, `/api/cluster/nodes`, `/api/cluster/nodes/health`, `/api/actions`.
+  - `POST /api/pipelines/{pipeline}/trigger?async=true` queues the run and returns HTTP `202` with `jobId` to avoid reverse-proxy timeouts.
+  - Saving a pipeline from the console rewrites only the `[[Pipeline]]` tables of `config.toml`; all other sections and
+    comments are kept. `GET /api/pipelines/{name}` does not return `manualToken`, and `PUT` preserves the existing
+    `manualToken` when left blank unless `clearManualToken = true`.
 
-## Build & Single Executable Packaging
+## Authentication & CORS
 
-To build Orin and the WebUI together into a single self-contained executable:
+Every instance protects its machine routes (`/remote/*`, `/trigger/*`) with `[Instance] token` via `X-Orin-Instance-Token`.
+For the WebUI management surface (`/api/*`), Orin supports QuantumOriginal CAS (`Authorization: Bearer <qo-token>`)
+restricted to an explicit allowlist of non-frozen full QO accounts (`account_type == "qo"`), plus optional instance-token fallback:
+
+```toml
+[Instance]
+token = "a-long-random-token-for-this-instance-only"
+
+[Auth]
+casEnabled = true
+qapiBaseUrl = "https://api.qoriginal.vip"
+allowedUids = [100000001]
+allowInstanceTokenFallback = true
+cacheTtlSeconds = 60
+
+[WebUI]
+allowedOrigins = ["https://orin.qoriginal.vip", "http://localhost:5173"]
+```
+
+All HTTP routes except the GitHub webhook (`/webhook`, `/webhook/github`, authenticated by HMAC signature), CORS preflights,
+and the public discovery endpoint (`GET /api/auth/info`) require either `X-Orin-Instance-Token` or (on `/api/*` when
+`casEnabled = true`) a verified allowlisted CAS Bearer token. Missing/invalid credentials receive `401`; valid QO
+accounts not in the allowlist receive `403` (`USER_NOT_ALLOWED`).
+
+Because tokens are plaintext, serve Orin behind HTTPS (e.g. internal DNS-01 TLS on `10.10.0.x` reverse proxies).
+
+## Build & Packaging
+
+To build Orin as a standalone backend executable (`build/bin/orin`, `build/libs/Orin-all.jar`):
 
 ```bash
 ./gradlew build
 ```
 
-This will automatically:
-1. Compile the React WebUI frontend in `webui/`.
-2. Bundle the frontend assets into Orin's resources.
-3. Package everything into a single directly runnable executable:
-   - Self-executing binary: `build/bin/orin` (executable with `./build/bin/orin`)
-   - Standalone fat jar: `build/libs/Orin-all.jar` (runnable with `java -jar build/libs/Orin-all.jar`)
+To optionally embed the `webui/` SPA into `src/main/resources/web/`:
+
+```bash
+./gradlew build -PembedWebUi=true
+```
 
 Configure cluster secrets and remotes in `config.toml`:
 

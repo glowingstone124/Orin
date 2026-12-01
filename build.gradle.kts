@@ -43,6 +43,8 @@ tasks.withType<org.gradle.jvm.tasks.Jar>().configureEach {
     }
 }
 
+val embedWebUi = providers.gradleProperty("embedWebUi").orNull?.toBooleanStrictOrNull() ?: false
+
 val webUiDir = when {
     file("webui/package.json").exists() -> file("webui")
     file("../Orin-WebUI/package.json").exists() -> file("../Orin-WebUI")
@@ -54,7 +56,7 @@ val buildWebUi by tasks.registering(Exec::class) {
     group = "build"
     description = "Builds the Orin-WebUI React project and syncs output to resources"
     onlyIf {
-        webUiDir.exists() && file("${webUiDir}/package.json").exists()
+        embedWebUi && webUiDir.exists() && file("${webUiDir}/package.json").exists()
     }
     workingDir = webUiDir
     val isWindows = System.getProperty("os.name").lowercase().contains("windows")
@@ -79,8 +81,12 @@ val buildWebUi by tasks.registering(Exec::class) {
     }
 }
 
-tasks.named("processResources") {
-    dependsOn(buildWebUi)
+tasks.named<org.gradle.language.jvm.tasks.ProcessResources>("processResources") {
+    if (embedWebUi) {
+        dependsOn(buildWebUi)
+    } else {
+        exclude("web/**")
+    }
 }
 
 val packageExecutable by tasks.registering {

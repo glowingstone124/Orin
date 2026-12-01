@@ -1,6 +1,8 @@
 package org.qo.pipeline
 
+import com.akuleshov7.ktoml.Toml
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.serialization.decodeFromString
 import org.qo.Config
 import org.qo.GithubPushEvent
 import org.qo.action.ActionLoader
@@ -10,9 +12,11 @@ import org.qo.secureEquals
 import org.qo.systemUtils.SystemCmdExecutor
 import org.qo.cluster.JobRegistry
 import org.qo.cluster.JobStatus
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.RejectedExecutionException
@@ -76,25 +80,51 @@ class PipelineService(
 	fun getRemotes(): List<Config.Remote> = remotes
 	fun getClusterConfig(): Config.Cluster = clusterConfig
 
-	fun addPipeline(pipeline: Config.Pipeline): Boolean {
+	private val configLock = Any()
+
+	fun addPipeline(pipeline: Config.Pipeline): Boolean = synchronized(configLock) {
+		validatePipeline(pipeline)
 		if (pipelineList.any { it.name == pipeline.name }) return false
-		pipelineList.add(pipeline)
-		persistConfig()
-		return true
+		commitPipelineChange { pipelineList.add(pipeline) }
+		true
 	}
 
-	fun updatePipeline(name: String, pipeline: Config.Pipeline): Boolean {
+	fun updatePipeline(name: String, pipeline: Config.Pipeline): Boolean = synchronized(configLock) {
+		validatePipeline(pipeline)
 		val idx = pipelineList.indexOfFirst { it.name == name }
 		if (idx < 0) return false
-		pipelineList[idx] = pipeline
-		persistConfig()
-		return true
+		require(pipeline.name == name || pipelineList.none { it.name == pipeline.name }) {
+			"Pipeline ${pipeline.name} already exists."
+		}
+		commitPipelineChange { pipelineList[idx] = pipeline }
+		true
 	}
 
-	fun deletePipeline(name: String): Boolean {
-		val removed = pipelineList.removeIf { it.name == name }
-		if (removed) persistConfig()
-		return removed
+	fun deletePipeline(name: String): Boolean = synchronized(configLock) {
+		if (pipelineList.none { it.name == name }) return false
+		commitPipelineChange { pipelineList.removeIf { it.name == name } }
+		true
+	}
+
+	// A pipeline that would make Orin refuse to start must be rejected before it is saved.
+	private fun validatePipeline(pipeline: Config.Pipeline) {
+		require(pipeline.name.isNotBlank()) { "Pipeline name must not be blank." }
+		require(!pipeline.enabled || !pipeline.triggers.contains(MANUAL_TRIGGER) || !pipeline.manualToken.isNullOrBlank()) {
+			"Manual trigger authentication is not configured for pipeline ${pipeline.name}."
+		}
+	}
+
+	private fun commitPipelineChange(change: () -> Unit) {
+		val snapshot = pipelineList.toList()
+		change()
+		try {
+			persistConfig()
+		} catch (e: Exception) {
+			pipelineList.clear()
+			pipelineList.addAll(snapshot)
+			logger.error(e) { "Failed to persist updated pipelines to config.toml" }
+			throw IllegalStateException("Failed to persist pipelines to config.toml: ${e.message}", e)
+		}
 	}
 
 	data class PipelineDurationMetrics(
@@ -321,30 +351,28 @@ class PipelineService(
 	private fun persistConfig() {
 		val configPath = workspaceRoot.resolve("config.toml")
 		if (!Files.exists(configPath)) return
+		val pipelinesToSave = pipelineList.toList()
+		val rendered = PipelineConfigFile.render(Files.readString(configPath), pipelinesToSave)
+		// Never replace a working config with one that would not load back identically.
+		val reloaded = Toml.decodeFromString<Config.Cfg>(rendered)
+		check(reloaded.pipelines == pipelinesToSave) { "Rendered configuration does not match the pipelines being saved." }
+
+		val tempFile = Files.createTempFile(configPath.toAbsolutePath().parent, "config", ".toml.tmp")
 		try {
-			val existing = Files.readString(configPath)
-			val sb = StringBuilder()
-			val parts = existing.split(Regex("(?m)^\\s*\\[\\[Pipeline\\]\\]"))
-			sb.append(parts[0].trimEnd())
-			sb.append("\n\n")
-			pipelineList.forEach { p ->
-				sb.append("[[Pipeline]]\n")
-				sb.append("name = \"${p.name}\"\n")
-				sb.append("enabled = ${p.enabled}\n")
-				if (p.repository != null) {
-					sb.append("repository = \"${p.repository}\"\n")
-				}
-				sb.append("triggers = [${p.triggers.joinToString(", ") { "\"$it\"" }}]\n")
-				if (p.manualToken != null) {
-					sb.append("manualToken = \"${p.manualToken}\"\n")
-				}
-				sb.append("actions = [${p.actions.joinToString(", ") { "\"$it\"" }}]\n\n")
+			Files.writeString(tempFile, rendered)
+			try {
+				Files.setPosixFilePermissions(tempFile, Files.getPosixFilePermissions(configPath))
+			} catch (_: UnsupportedOperationException) {
 			}
-			Files.writeString(configPath, sb.toString())
-			logger.info { "Persisted updated pipelines to config.toml" }
-		} catch (e: Exception) {
-			logger.error(e) { "Failed to persist updated pipelines to config.toml" }
+			try {
+				Files.move(tempFile, configPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+			} catch (_: AtomicMoveNotSupportedException) {
+				Files.move(tempFile, configPath, StandardCopyOption.REPLACE_EXISTING)
+			}
+		} finally {
+			Files.deleteIfExists(tempFile)
 		}
+		logger.info { "Persisted updated pipelines to config.toml" }
 	}
 
 	data class PipelineExecution(
@@ -364,6 +392,7 @@ class PipelineService(
 	)
 
 	enum class ManualTriggerStatus {
+		QUEUED,
 		SUCCESS,
 		NOT_FOUND,
 		DISABLED,
@@ -378,6 +407,52 @@ class PipelineService(
 		val execution: PipelineExecution? = null,
 		val jobId: String? = null,
 	)
+
+	data class RemoteNodeHealth(
+		val name: String,
+		val url: String,
+		val hasToken: Boolean,
+		val status: String,
+		val httpStatus: Int? = null,
+		val latencyMs: Long? = null,
+		val error: String? = null,
+	)
+
+	fun probeRemotes(timeoutMillis: Long = 2_000L): List<RemoteNodeHealth> {
+		if (remotes.isEmpty()) return emptyList()
+		val client = java.net.http.HttpClient.newBuilder()
+			.connectTimeout(java.time.Duration.ofMillis(timeoutMillis))
+			.build()
+		return remotes.map { remote ->
+			val targetUrl = remote.url.trimEnd('/') + "/"
+			val startNanos = System.nanoTime()
+			try {
+				val request = java.net.http.HttpRequest.newBuilder(java.net.URI.create(targetUrl))
+					.timeout(java.time.Duration.ofMillis(timeoutMillis))
+					.GET()
+					.build()
+				val response = client.send(request, java.net.http.HttpResponse.BodyHandlers.discarding())
+				val elapsedMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(0L)
+				val code = response.statusCode()
+				RemoteNodeHealth(
+					name = remote.name,
+					url = remote.url,
+					hasToken = !remote.token.isNullOrBlank(),
+					status = if (code in 200..399) "ONLINE" else "HTTP $code",
+					httpStatus = code,
+					latencyMs = elapsedMs,
+				)
+			} catch (e: Exception) {
+				RemoteNodeHealth(
+					name = remote.name,
+					url = remote.url,
+					hasToken = !remote.token.isNullOrBlank(),
+					status = "OFFLINE / UNREACHABLE",
+					error = e.message ?: e::class.simpleName,
+				)
+			}
+		}
+	}
 
 	fun handleGithubPush(event: GithubPushEvent): List<PipelineExecution> {
 		val contexts = githubPipelineContexts(event)
@@ -406,7 +481,12 @@ class PipelineService(
 		}
 	}
 
-	fun triggerPipeline(name: String, request: ManualTriggerRequest): ManualTriggerResult {
+	fun triggerPipeline(
+		name: String,
+		request: ManualTriggerRequest,
+		skipManualTokenCheck: Boolean = false,
+		async: Boolean = false,
+	): ManualTriggerResult {
 		val pipeline = pipelineList.firstOrNull { it.name == name }
 			?: return ManualTriggerResult(
 				status = ManualTriggerStatus.NOT_FOUND,
@@ -425,18 +505,20 @@ class PipelineService(
 			)
 		}
 		val expectedToken = pipeline.manualToken?.takeIf(String::isNotBlank)
-		if (expectedToken == null) {
-			logger.error { "Manual trigger authentication is not configured for pipeline=$name" }
-			return ManualTriggerResult(
-				status = ManualTriggerStatus.UNAUTHORIZED,
-				message = "Manual trigger authentication is not configured.",
-			)
-		}
-		if (!secureEquals(expectedToken, request.token)) {
-			return ManualTriggerResult(
-				status = ManualTriggerStatus.UNAUTHORIZED,
-				message = "Manual trigger token is invalid.",
-			)
+		if (!skipManualTokenCheck || !request.token.isNullOrBlank()) {
+			if (expectedToken == null) {
+				logger.error { "Manual trigger authentication is not configured for pipeline=$name" }
+				return ManualTriggerResult(
+					status = ManualTriggerStatus.UNAUTHORIZED,
+					message = "Manual trigger authentication is not configured.",
+				)
+			}
+			if (!secureEquals(expectedToken, request.token)) {
+				return ManualTriggerResult(
+					status = ManualTriggerStatus.UNAUTHORIZED,
+					message = "Manual trigger token is invalid.",
+				)
+			}
 		}
 
 		val job = jobRegistry.createJob(name, MANUAL_TRIGGER, request.inputs)
@@ -451,6 +533,13 @@ class PipelineService(
 			return ManualTriggerResult(
 				status = ManualTriggerStatus.BUSY,
 				message = "Pipeline queue is full. Try again later.",
+				jobId = job.id,
+			)
+		}
+		if (async) {
+			return ManualTriggerResult(
+				status = ManualTriggerStatus.QUEUED,
+				message = "Pipeline $name accepted and queued with job ID ${job.id}.",
 				jobId = job.id,
 			)
 		}

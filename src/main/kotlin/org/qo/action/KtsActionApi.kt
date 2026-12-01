@@ -141,9 +141,9 @@ class KtsActionApi(
 		)
 	}
 
-	fun remoteByUrl(name: String, url: String, token: String? = null): RemoteNode {
+	fun remoteByUrl(name: String, url: String, token: String? = null, instanceToken: String? = null): RemoteNode {
 		return RemoteNode(
-			remote = Config.Remote(name = name, url = url, token = token),
+			remote = Config.Remote(name = name, url = url, token = token, instanceToken = instanceToken),
 			defaultToken = clusterConfig.nodeToken,
 		)
 	}

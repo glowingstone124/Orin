@@ -55,6 +55,7 @@ class MultiNodeOrchestrationTest {
 		val webhookB = WebHook(
 			pipelineService = nodeBPipelineService,
 			clusterConfig = Config.Cluster(nodeToken = "cluster-secret-123"),
+			instanceToken = "node-b-instance-token",
 		)
 		val server = webhookB.createServer(
 			Config.Webhook(
@@ -107,6 +108,7 @@ class MultiNodeOrchestrationTest {
 					name = "NodeB",
 					url = nodeBUrl,
 					token = "cluster-secret-123",
+					instanceToken = "node-b-instance-token",
 				)
 			),
 		)

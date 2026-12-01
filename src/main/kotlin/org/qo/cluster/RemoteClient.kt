@@ -3,6 +3,7 @@ package org.qo.cluster
 import com.google.gson.Gson
 import io.github.oshai.kotlinlogging.KotlinLogging
 import org.qo.Config
+import org.qo.INSTANCE_TOKEN_HEADER
 import org.qo.systemUtils.ProgressLogger
 import java.net.URI
 import java.net.http.HttpClient
@@ -57,6 +58,16 @@ class RemoteNode(
 	private val logger = KotlinLogging.logger("RemoteNode[${remote.name}]")
 	val baseUrl: String = remote.url.trimEnd('/')
 	val token: String? = remote.token?.takeIf(String::isNotBlank) ?: defaultToken?.takeIf(String::isNotBlank)
+	val instanceToken: String? = remote.instanceToken?.takeIf(String::isNotBlank)
+
+	fun authenticate(builder: HttpRequest.Builder): HttpRequest.Builder {
+		token?.let {
+			builder.header("Authorization", "Bearer $it")
+			builder.header("X-Orin-Token", it)
+		}
+		instanceToken?.let { builder.header(INSTANCE_TOKEN_HEADER, it) }
+		return builder
+	}
 
 	fun trigger(pipeline: String, inputs: Map<String, String> = emptyMap()): RemoteJob {
 		val uri = URI.create("$baseUrl/remote/trigger/$pipeline")
@@ -66,10 +77,7 @@ class RemoteNode(
 			.header("Content-Type", "application/json")
 			.POST(HttpRequest.BodyPublishers.ofString(bodyJson))
 
-		token?.let {
-			requestBuilder.header("Authorization", "Bearer $it")
-			requestBuilder.header("X-Orin-Token", it)
-		}
+		authenticate(requestBuilder)
 
 		logger.info { "Triggering remote pipeline '$pipeline' at $uri" }
 		val response = httpClient.send(requestBuilder.build(), HttpResponse.BodyHandlers.ofString())
@@ -120,10 +128,7 @@ class RemoteJob(
 			.timeout(Duration.ofSeconds(15))
 			.GET()
 
-		remoteNode.token?.let {
-			requestBuilder.header("Authorization", "Bearer $it")
-			requestBuilder.header("X-Orin-Token", it)
-		}
+		remoteNode.authenticate(requestBuilder)
 
 		val response = httpClient.send(requestBuilder.build(), HttpResponse.BodyHandlers.ofString())
 		if (response.statusCode() != 200) {
@@ -184,10 +189,7 @@ class RemoteJob(
 			.timeout(Duration.ofSeconds(60))
 			.GET()
 
-		remoteNode.token?.let {
-			requestBuilder.header("Authorization", "Bearer $it")
-			requestBuilder.header("X-Orin-Token", it)
-		}
+		remoteNode.authenticate(requestBuilder)
 
 		logger.info { "Downloading artifact '$artifactName' from $uri to $destination" }
 		val resolvedDest = destination.toAbsolutePath().normalize()

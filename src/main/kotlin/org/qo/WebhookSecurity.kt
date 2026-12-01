@@ -5,6 +5,8 @@ import java.security.MessageDigest
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
+const val INSTANCE_TOKEN_HEADER = "X-Orin-Instance-Token"
+
 class GithubWebhookAuthenticator(secret: String) {
 	private val secretBytes = secret.toByteArray(StandardCharsets.UTF_8)
 

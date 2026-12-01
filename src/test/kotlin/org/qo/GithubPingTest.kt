@@ -14,7 +14,7 @@ class GithubPingTest {
     @Test
     fun `webhook ping verifies its signature without dispatching a push`() {
         val port = ServerSocket(0).use { it.localPort }
-        val server = WebHook(githubAuthenticator=GithubWebhookAuthenticator("test-secret"))
+        val server = WebHook(githubAuthenticator=GithubWebhookAuthenticator("test-secret"), instanceToken = "instance-secret")
             .createServer(Config.Webhook(true, "127.0.0.1", port, "test-secret"))
         server.start(wait=false)
         try {

@@ -2,29 +2,37 @@ package org.qo
 
 import com.google.gson.Gson
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.server.application.ApplicationCall
+import io.ktor.server.application.ApplicationCallPipeline
+import io.ktor.server.application.call
 import io.ktor.server.application.install
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.http.content.singlePageApplication
 import io.ktor.server.netty.Netty
 import io.ktor.server.plugins.cors.routing.CORS
 import io.ktor.server.request.header
+import io.ktor.server.request.httpMethod
+import io.ktor.server.request.path
 import io.ktor.server.request.receiveText
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondFile
+import io.ktor.server.response.respondText
 import io.ktor.server.routing.delete
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.put
 import io.ktor.server.routing.routing
+import io.ktor.util.AttributeKey
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import org.qo.cluster.JobStatus
 import org.qo.pipeline.PipelineService
+import java.net.URI
 
 interface Events
 
@@ -73,24 +81,109 @@ class WebHook(
 		private val pipelineService: PipelineService = PipelineService(emptyList()),
 		private val githubAuthenticator: GithubWebhookAuthenticator? = null,
 		private val clusterConfig: Config.Cluster = Config.Cluster(),
+		private val instanceToken: String? = null,
+		private val authConfig: Config.Auth = Config.Auth(),
+		private val webUiConfig: Config.WebUI = Config.WebUI(),
+		private val casAuthenticator: CasAuthenticator? = null,
 ) {
 	private val gson = Gson()
 	private val logger = KotlinLogging.logger("WebHook")
 
 	fun createServer(cfg: Config.Webhook): io.ktor.server.engine.EmbeddedServer<*, *> {
 		require(cfg.maxRequestBytes > 0) { "Webhook maxRequestBytes must be positive." }
+		val expectedInstanceToken = requireNotNull(instanceToken?.takeIf(String::isNotBlank)) {
+			"Instance token must be configured to protect the management API."
+		}
+		val activeCasAuthenticator = casAuthenticator ?: if (authConfig.casEnabled) CasAuthenticator(authConfig) else null
 		logger.info { "Configuring server on ${cfg.endpoint}:${cfg.port}" }
 		return embeddedServer(Netty, port = cfg.port, host = cfg.endpoint) {
 			install(CORS) {
-				anyHost()
+				if (webUiConfig.allowAnyOrigin || webUiConfig.allowedOrigins.any { it.trim() == "*" }) {
+					anyHost()
+				} else {
+					for (origin in webUiConfig.allowedOrigins) {
+						val trimmed = origin.trim()
+						if (trimmed.isEmpty()) continue
+						val uri = runCatching { URI.create(trimmed) }.getOrNull() ?: continue
+						val scheme = uri.scheme?.lowercase() ?: continue
+						val host = uri.host ?: continue
+						val hostWithPort = if (uri.port > 0) "$host:${uri.port}" else host
+						allowHost(hostWithPort, schemes = listOf(scheme))
+					}
+				}
 				allowHeader(HttpHeaders.ContentType)
 				allowHeader(HttpHeaders.Authorization)
 				allowHeader("X-Orin-Token")
+				allowHeader(INSTANCE_TOKEN_HEADER)
+				exposeHeader(HttpHeaders.ContentDisposition)
 				allowMethod(HttpMethod.Options)
 				allowMethod(HttpMethod.Get)
 				allowMethod(HttpMethod.Post)
 				allowMethod(HttpMethod.Put)
 				allowMethod(HttpMethod.Delete)
+			}
+			intercept(ApplicationCallPipeline.Plugins) {
+				val method = call.request.httpMethod
+				val path = call.request.path()
+				if (!requiresInstanceToken(method, path)) {
+					return@intercept
+				}
+				val root = path.split('/').firstOrNull { it.isNotEmpty() }?.lowercase()
+				val instanceAllowedForPath = root != "api" || !authConfig.casEnabled || authConfig.allowInstanceTokenFallback
+				val suppliedInstanceToken = call.request.header(INSTANCE_TOKEN_HEADER)?.trim()
+				if (instanceAllowedForPath && secureEquals(expectedInstanceToken, suppliedInstanceToken)) {
+					call.attributes.put(AUTH_PRINCIPAL_KEY, RequestPrincipal.InstanceToken)
+					return@intercept
+				}
+				if (authConfig.casEnabled && root == "api") {
+					val bearerToken = extractBearerToken(call)
+					if (bearerToken != null) {
+						when (val authResult = activeCasAuthenticator!!.authenticate(bearerToken)) {
+							is CasAuthResult.Allowed -> {
+								call.attributes.put(AUTH_PRINCIPAL_KEY, RequestPrincipal.CasAdmin(authResult.principal))
+								return@intercept
+							}
+							is CasAuthResult.Unauthorized -> {
+								call.respondText(
+									gson.toJson(mapOf("code" to authResult.code, "message" to authResult.message)),
+									ContentType.Application.Json,
+									HttpStatusCode.Unauthorized,
+								)
+								finish()
+								return@intercept
+							}
+							is CasAuthResult.Forbidden -> {
+								call.respondText(
+									gson.toJson(mapOf("code" to authResult.code, "message" to authResult.message)),
+									ContentType.Application.Json,
+									HttpStatusCode.Forbidden,
+								)
+								finish()
+								return@intercept
+							}
+							is CasAuthResult.UpstreamError -> {
+								call.respondText(
+									gson.toJson(mapOf("code" to "CAS_UPSTREAM_ERROR", "message" to authResult.message)),
+									ContentType.Application.Json,
+									HttpStatusCode.ServiceUnavailable,
+								)
+								finish()
+								return@intercept
+							}
+						}
+					}
+				}
+				call.respondText(
+					gson.toJson(
+						mapOf(
+							"code" to INSTANCE_AUTH_ERROR_CODE,
+							"message" to "Instance token or CAS authorization is missing or invalid.",
+						)
+					),
+					ContentType.Application.Json,
+					HttpStatusCode.Unauthorized,
+				)
+				finish()
 			}
 			routing {
 				val hasWebUi = Thread.currentThread().contextClassLoader.getResource("web/index.html") != null
@@ -104,6 +197,28 @@ class WebHook(
 					get("/") {
 						call.respond(HttpStatusCode.OK, "Orin running")
 					}
+				}
+				get("/api/auth/info") {
+					val info = mapOf(
+						"casEnabled" to authConfig.casEnabled,
+						"allowInstanceToken" to (!authConfig.casEnabled || authConfig.allowInstanceTokenFallback),
+						"qapiBaseUrl" to if (authConfig.casEnabled) authConfig.qapiBaseUrl else null,
+						"clientId" to "orin",
+					)
+					call.respondText(gson.toJson(info), ContentType.Application.Json, HttpStatusCode.OK)
+				}
+				get("/api/auth/me") {
+					val principal = call.attributes.getOrNull(AUTH_PRINCIPAL_KEY)
+					val body = when (principal) {
+						is RequestPrincipal.CasAdmin -> mapOf(
+							"authType" to "cas",
+							"uid" to principal.principal.uid,
+							"username" to principal.principal.username,
+							"clientId" to principal.principal.clientId,
+						)
+						is RequestPrincipal.InstanceToken, null -> mapOf("authType" to "instance")
+					}
+					call.respondText(gson.toJson(body), ContentType.Application.Json, HttpStatusCode.OK)
 				}
 				get("/api/status") {
 					val queue = pipelineService.getQueueStatus()
@@ -152,7 +267,6 @@ class WebHook(
 						"repository" to pipeline.repository,
 						"triggers" to pipeline.triggers,
 						"hasManualToken" to !pipeline.manualToken.isNullOrBlank(),
-						"manualToken" to pipeline.manualToken,
 						"actions" to pipeline.actions,
 						"metrics" to metrics.byPipeline[name],
 					)
@@ -165,7 +279,15 @@ class WebHook(
 						call.respond(HttpStatusCode.BadRequest, "Invalid pipeline payload.")
 						return@post
 					}
-					val created = pipelineService.addPipeline(pipeline)
+					val created = try {
+						pipelineService.addPipeline(pipeline)
+					} catch (e: IllegalArgumentException) {
+						call.respond(HttpStatusCode.BadRequest, e.message ?: "Invalid pipeline payload.")
+						return@post
+					} catch (e: IllegalStateException) {
+						call.respond(HttpStatusCode.InternalServerError, e.message ?: "Failed to persist configuration.")
+						return@post
+					}
 					if (!created) {
 						call.respond(HttpStatusCode.Conflict, "Pipeline ${pipeline.name} already exists.")
 						return@post
@@ -178,12 +300,34 @@ class WebHook(
 						return@put
 					}
 					val receivedBody = call.receiveLimitedText(cfg.maxRequestBytes) ?: ""
-					val pipeline = runCatching { gson.fromJson(receivedBody, Config.Pipeline::class.java) }.getOrNull()
-					if (pipeline == null || pipeline.name.isBlank()) {
+					val payload = runCatching { gson.fromJson(receivedBody, PipelineUpdatePayload::class.java) }.getOrNull()
+					if (payload == null || payload.name.isBlank()) {
 						call.respond(HttpStatusCode.BadRequest, "Invalid pipeline payload.")
 						return@put
 					}
-					val updated = pipelineService.updatePipeline(name, pipeline)
+					val existing = pipelineService.getPipeline(name)
+					val resolvedManualToken = when {
+						payload.clearManualToken -> null
+						!payload.manualToken.isNullOrBlank() -> payload.manualToken.trim()
+						else -> existing?.manualToken
+					}
+					val pipeline = Config.Pipeline(
+						name = payload.name,
+						enabled = payload.enabled,
+						repository = payload.repository,
+						triggers = payload.triggers,
+						manualToken = resolvedManualToken,
+						actions = payload.actions,
+					)
+					val updated = try {
+						pipelineService.updatePipeline(name, pipeline)
+					} catch (e: IllegalArgumentException) {
+						call.respond(HttpStatusCode.BadRequest, e.message ?: "Invalid pipeline payload.")
+						return@put
+					} catch (e: IllegalStateException) {
+						call.respond(HttpStatusCode.InternalServerError, e.message ?: "Failed to persist configuration.")
+						return@put
+					}
 					if (!updated) {
 						call.respond(HttpStatusCode.NotFound, "Pipeline $name not found.")
 						return@put
@@ -195,7 +339,12 @@ class WebHook(
 						call.respond(HttpStatusCode.BadRequest, "Missing pipeline name.")
 						return@delete
 					}
-					val deleted = pipelineService.deletePipeline(name)
+					val deleted = try {
+						pipelineService.deletePipeline(name)
+					} catch (e: IllegalStateException) {
+						call.respond(HttpStatusCode.InternalServerError, e.message ?: "Failed to persist configuration.")
+						return@delete
+					}
 					if (!deleted) {
 						call.respond(HttpStatusCode.NotFound, "Pipeline $name not found.")
 						return@delete
@@ -339,6 +488,15 @@ class WebHook(
 					)
 					call.respond(HttpStatusCode.OK, gson.toJson(responseMap))
 				}
+				get("/api/jobs/{jobId}/artifacts/{artifactName}") {
+					val jobId = call.parameters["jobId"]
+					val artifactName = call.parameters["artifactName"]
+					if (jobId == null || artifactName == null) {
+						call.respond(HttpStatusCode.BadRequest, "Missing jobId or artifactName.")
+						return@get
+					}
+					respondArtifactFile(call, jobId, artifactName)
+				}
 				post("/api/pipelines/{pipeline}/trigger") {
 					val pipelineName = call.parameters["pipeline"]
 					if (pipelineName == null) {
@@ -347,15 +505,23 @@ class WebHook(
 					}
 					val receivedBody = call.receiveLimitedText(cfg.maxRequestBytes) ?: ""
 					val request = parseManualTriggerRequest(receivedBody) ?: PipelineService.ManualTriggerRequest()
-					val token = request.token ?: extractToken(call)
-					val finalRequest = request.copy(token = token)
-					val result = pipelineService.triggerPipeline(pipelineName, finalRequest)
+					val explicitManualToken = request.token ?: extractManualToken(call)
+					val finalRequest = request.copy(token = explicitManualToken)
+					val asyncMode = call.request.queryParameters["async"]?.toBooleanStrictOrNull() == true
+					val result = pipelineService.triggerPipeline(
+						name = pipelineName,
+						request = finalRequest,
+						skipManualTokenCheck = call.attributes.contains(AUTH_PRINCIPAL_KEY),
+						async = asyncMode,
+					)
 					val resp = mapOf(
 						"jobId" to result.jobId,
 						"status" to result.status.name,
 						"message" to result.message,
 					)
 					when (result.status) {
+						PipelineService.ManualTriggerStatus.QUEUED ->
+							call.respond(HttpStatusCode.Accepted, gson.toJson(resp))
 						PipelineService.ManualTriggerStatus.SUCCESS ->
 							call.respond(HttpStatusCode.OK, gson.toJson(resp))
 						PipelineService.ManualTriggerStatus.NOT_FOUND ->
@@ -379,6 +545,9 @@ class WebHook(
 						)
 					}
 					call.respond(HttpStatusCode.OK, gson.toJson(remotes))
+				}
+				get("/api/cluster/nodes/health") {
+					call.respond(HttpStatusCode.OK, gson.toJson(pipelineService.probeRemotes()))
 				}
 					post("/webhook") {
 						handleGithubWebhook(call, cfg)
@@ -404,6 +573,8 @@ class WebHook(
 					}
 					val result = pipelineService.triggerPipeline(pipelineName, request)
 					when (result.status) {
+						PipelineService.ManualTriggerStatus.QUEUED ->
+							call.respond(HttpStatusCode.Accepted, result.message)
 						PipelineService.ManualTriggerStatus.SUCCESS ->
 							call.respond(HttpStatusCode.OK, result.message)
 						PipelineService.ManualTriggerStatus.NOT_FOUND ->
@@ -488,20 +659,24 @@ class WebHook(
 						call.respond(HttpStatusCode.Unauthorized, "Unauthorized")
 						return@get
 					}
-					val job = pipelineService.jobRegistry.getJob(jobId)
-					if (job == null) {
-						call.respond(HttpStatusCode.NotFound, "Job $jobId not found.")
-						return@get
-					}
-					val artifactPath = job.artifacts[artifactName]
-					if (artifactPath == null || !artifactPath.toFile().exists()) {
-						call.respond(HttpStatusCode.NotFound, "Artifact '$artifactName' not found for job $jobId.")
-						return@get
-					}
-					call.respondFile(artifactPath.toFile())
+					respondArtifactFile(call, jobId, artifactName)
 				}
 			}
 		}
+	}
+
+	private suspend fun respondArtifactFile(call: ApplicationCall, jobId: String, artifactName: String) {
+		val job = pipelineService.jobRegistry.getJob(jobId)
+		if (job == null) {
+			call.respond(HttpStatusCode.NotFound, "Job $jobId not found.")
+			return
+		}
+		val artifactPath = job.artifacts[artifactName]
+		if (artifactPath == null || !artifactPath.toFile().exists()) {
+			call.respond(HttpStatusCode.NotFound, "Artifact '$artifactName' not found for job $jobId.")
+			return
+		}
+		call.respondFile(artifactPath.toFile())
 	}
 
 	fun runWebhookEndpoint(cfg: Config.Webhook) {
@@ -599,6 +774,21 @@ class WebHook(
 		val inputs: Map<String, String> = emptyMap(),
 	)
 
+	data class PipelineUpdatePayload(
+		val name: String = "",
+		val enabled: Boolean = true,
+		val repository: String? = null,
+		val triggers: List<String> = emptyList(),
+		val manualToken: String? = null,
+		val clearManualToken: Boolean = false,
+		val actions: List<String> = emptyList(),
+	)
+
+	sealed interface RequestPrincipal {
+		data object InstanceToken : RequestPrincipal
+		data class CasAdmin(val principal: CasPrincipal) : RequestPrincipal
+	}
+
 	fun parseClusterTriggerRequest(payload: String): ClusterTriggerPayload {
 		if (payload.isBlank()) {
 			return ClusterTriggerPayload()
@@ -610,11 +800,15 @@ class WebHook(
 		}
 	}
 
-	private fun extractToken(call: ApplicationCall): String? {
-		val authHeader = call.request.header(HttpHeaders.Authorization)
-		if (authHeader != null && authHeader.startsWith("Bearer ", ignoreCase = true)) {
-			return authHeader.substring(7).trim()
+	private fun extractBearerToken(call: ApplicationCall): String? {
+		val authHeader = call.request.header(HttpHeaders.Authorization) ?: return null
+		if (!authHeader.startsWith("Bearer ", ignoreCase = true)) {
+			return null
 		}
+		return authHeader.substring(7).trim().takeIf { it.isNotEmpty() }
+	}
+
+	private fun extractManualToken(call: ApplicationCall): String? {
 		val customHeader = call.request.header("X-Orin-Token")
 		if (!customHeader.isNullOrBlank()) {
 			return customHeader.trim()
@@ -626,6 +820,10 @@ class WebHook(
 		return null
 	}
 
+	private fun extractToken(call: ApplicationCall): String? {
+		return extractBearerToken(call) ?: extractManualToken(call)
+	}
+
 	private fun verifyClusterToken(token: String?): Boolean {
 		val expected = clusterConfig.nodeToken?.takeIf(String::isNotBlank) ?: return true
 		return secureEquals(expected, token)
@@ -635,5 +833,25 @@ class WebHook(
 		private const val GITHUB_EVENT_HEADER = "X-GitHub-Event"
 		private const val GITHUB_SIGNATURE_HEADER = "X-Hub-Signature-256"
 		private const val GITHUB_PUSH_EVENT = "push"
+		const val INSTANCE_AUTH_ERROR_CODE = "INSTANCE_AUTH"
+		private val AUTH_PRINCIPAL_KEY = AttributeKey<RequestPrincipal>("OrinAuthPrincipal")
+		private val PROTECTED_ROOTS = setOf("api", "remote", "trigger")
+
+		// GitHub deliveries authenticate with their own HMAC signature; static assets, auth discovery, and CORS preflights are public.
+		internal fun requiresInstanceToken(method: HttpMethod, path: String): Boolean {
+			val segments = path.split('/').filter { it.isNotEmpty() }
+			val root = segments.firstOrNull()?.lowercase()
+			return when {
+				method == HttpMethod.Options -> false
+				root == "webhook" -> false
+				(method == HttpMethod.Get || method == HttpMethod.Head) &&
+					segments.size == 3 &&
+					segments[0].equals("api", ignoreCase = true) &&
+					segments[1].equals("auth", ignoreCase = true) &&
+					segments[2].equals("info", ignoreCase = true) -> false
+				root in PROTECTED_ROOTS -> true
+				else -> method != HttpMethod.Get && method != HttpMethod.Head
+			}
+		}
 	}
 }

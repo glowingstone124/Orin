@@ -4,10 +4,14 @@ import com.google.gson.Gson
 import io.ktor.server.engine.EmbeddedServer
 import org.qo.cluster.JobStatus
 import org.qo.pipeline.PipelineService
+import java.nio.file.Files
+import java.nio.file.Path
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import kotlin.io.path.readText
+import kotlin.io.path.writeText
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -18,12 +22,52 @@ import kotlin.test.assertTrue
 class WebUiApiTest {
 	private var server: EmbeddedServer<*, *>? = null
 	private val port = 19923
-	private val client = HttpClient.newHttpClient()
+	private val instanceToken = "instance-secret"
+	private val rawClient = HttpClient.newHttpClient()
+	private val client = object {
+		fun send(request: HttpRequest, handler: HttpResponse.BodyHandler<String>): HttpResponse<String> =
+			rawClient.send(
+				HttpRequest.newBuilder(request) { _, _ -> true }.header(INSTANCE_TOKEN_HEADER, instanceToken).build(),
+				handler,
+			)
+	}
 	private val gson = Gson()
 	private lateinit var pipelineService: PipelineService
+	private lateinit var workspace: Path
 
 	@BeforeTest
 	fun setup() {
+		workspace = Files.createTempDirectory("orin-webui-api")
+		workspace.resolve("config.toml").writeText(
+			"""
+			[Webhook]
+			enabled = true
+			endpoint = "127.0.0.1"
+			port = $port
+			githubSecret = "secret"
+
+			[Instance]
+			token = "$instanceToken"
+
+			[[Pipeline]]
+			name = "test-pipeline"
+			enabled = true
+			triggers = ["manual"]
+			manualToken = "test-token"
+			actions = []
+
+			[Runner]
+			queueCapacity = 7
+
+			[Cluster]
+			nodeToken = "cluster-secret"
+
+			[[Remote]]
+			name = "NodeTest"
+			url = "http://127.0.0.1:19999"
+			token = "rem-tok"
+			""".trimIndent() + "\n"
+		)
 		pipelineService = PipelineService(
 			pipelines = listOf(
 				Config.Pipeline(
@@ -33,11 +77,16 @@ class WebUiApiTest {
 					actions = emptyList(),
 				)
 			),
+			workspaceRoot = workspace,
 			remotes = listOf(
 				Config.Remote(name = "NodeTest", url = "http://127.0.0.1:19999", token = "rem-tok")
 			),
 		)
-		val webhook = WebHook(pipelineService = pipelineService)
+		val webhook = WebHook(
+			pipelineService = pipelineService,
+			githubAuthenticator = GithubWebhookAuthenticator("secret"),
+			instanceToken = instanceToken,
+		)
 		server = webhook.createServer(
 			Config.Webhook(
 				enabled = true,
@@ -51,6 +100,7 @@ class WebUiApiTest {
 	@AfterTest
 	fun tearDown() {
 		server?.stop(500, 1000)
+		workspace.toFile().deleteRecursively()
 	}
 
 	@Test
@@ -59,17 +109,21 @@ class WebUiApiTest {
 			.uri(URI.create("http://127.0.0.1:$port/"))
 			.GET()
 			.build()
-		val response = client.send(request, HttpResponse.BodyHandlers.ofString())
+		val response = rawClient.send(request, HttpResponse.BodyHandlers.ofString())
 
 		assertEquals(200, response.statusCode())
 		assertTrue(response.body().contains("Orin Console") || response.body().contains("Orin running"))
 
-		val assetReq = HttpRequest.newBuilder()
-			.uri(URI.create("http://127.0.0.1:$port/assets/index-DqjJGyv2.css"))
-			.GET()
-			.build()
-		val assetResp = client.send(assetReq, HttpResponse.BodyHandlers.ofString())
-		assertEquals(200, assetResp.statusCode())
+		val assetPath = Regex("""/assets/[^"]+\\.css""").find(response.body())?.value
+		if (assetPath != null) {
+			val assetReq = HttpRequest.newBuilder()
+				.uri(URI.create("http://127.0.0.1:$port$assetPath"))
+				.GET()
+				.build()
+			// Static assets stay public so the console can load and prompt for the instance token.
+			val assetResp = rawClient.send(assetReq, HttpResponse.BodyHandlers.ofString())
+			assertEquals(200, assetResp.statusCode())
+		}
 	}
 
 	@Test
@@ -180,6 +234,11 @@ class WebUiApiTest {
 			.build()
 		val createResp = client.send(createReq, HttpResponse.BodyHandlers.ofString())
 		assertEquals(201, createResp.statusCode())
+		val savedConfig = workspace.resolve("config.toml").readText()
+		assertTrue(savedConfig.contains("""name = "new-pipeline""""))
+		for (section in listOf("[Instance]", "[Runner]", "[Cluster]", "[[Remote]]", "queueCapacity = 7", "nodeToken = \"cluster-secret\"")) {
+			assertTrue(savedConfig.contains(section), "config.toml lost $section after saving a pipeline")
+		}
 
 		// 2. View pipeline
 		val viewReq = HttpRequest.newBuilder()
@@ -312,5 +371,69 @@ class WebUiApiTest {
 		// Verify 404 after deletion
 		val notFoundResp = client.send(getReq, HttpResponse.BodyHandlers.ofString())
 		assertEquals(404, notFoundResp.statusCode())
+	}
+
+	@Test
+	fun `management api rejects requests without the instance token`() {
+		fun status(path: String, method: String = "GET", token: String? = null, headers: Map<String, String> = emptyMap()): HttpResponse<String> {
+			val builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port$path"))
+				.method(method, if (method == "GET") HttpRequest.BodyPublishers.noBody() else HttpRequest.BodyPublishers.ofString("{}"))
+			token?.let { builder.header(INSTANCE_TOKEN_HEADER, it) }
+			headers.forEach { (k, v) -> builder.header(k, v) }
+			return rawClient.send(builder.build(), HttpResponse.BodyHandlers.ofString())
+		}
+
+		for (path in listOf("/api/status", "/api/pipelines/test-pipeline", "/api/actions", "/api/jobs")) {
+			assertEquals(401, status(path).statusCode(), path)
+			assertEquals(401, status(path, token = "wrong").statusCode(), path)
+			assertEquals(200, status(path, token = instanceToken).statusCode(), path)
+		}
+		val denied = status("/api/status")
+		assertEquals("INSTANCE_AUTH", gson.fromJson(denied.body(), Map::class.java)["code"])
+		assertEquals(401, status("/api/pipelines", "POST").statusCode())
+		assertEquals(401, status("/api/pipelines/test-pipeline", "DELETE").statusCode())
+		assertEquals(401, status("/api/API/status").statusCode())
+		assertEquals(401, status("//api/status").statusCode())
+		assertEquals(401, status("/trigger/test-pipeline", "POST").statusCode())
+		assertEquals(401, status("/remote/jobs/x/status", headers = mapOf("X-Orin-Token" to "cluster-secret")).statusCode())
+		// A valid manual or cluster token alone does not grant access.
+		assertEquals(401, status("/api/pipelines/test-pipeline/trigger", "POST", headers = mapOf("X-Orin-Token" to "test-token")).statusCode())
+		assertEquals(200, status("/api/status", token = " $instanceToken ").statusCode())
+
+		// GitHub deliveries are verified by signature, not by the instance token.
+		val webhook = status("/webhook", "POST")
+		assertEquals(400, webhook.statusCode())
+		val signed = status("/webhook/github", "POST", headers = mapOf("X-GitHub-Event" to "ping"))
+		assertEquals(401, signed.statusCode())
+		assertTrue(signed.body().contains("signature"))
+	}
+
+	@Test
+	fun `failed config write is reported and rolled back`() {
+		val configFile = workspace.resolve("config.toml").toFile()
+		val original = configFile.readText()
+		assertTrue(workspace.toFile().setWritable(false))
+		try {
+			if (workspace.toFile().canWrite()) return // running as a user that ignores permissions
+			val request = HttpRequest.newBuilder()
+				.uri(URI.create("http://127.0.0.1:$port/api/pipelines"))
+				.POST(HttpRequest.BodyPublishers.ofString("""{"name":"will-fail","triggers":[],"actions":[]}"""))
+				.build()
+			assertEquals(500, client.send(request, HttpResponse.BodyHandlers.ofString()).statusCode())
+		} finally {
+			workspace.toFile().setWritable(true)
+		}
+		assertEquals(original, configFile.readText())
+		assertEquals(listOf("test-pipeline"), pipelineService.getPipelines().map { it.name })
+	}
+
+	@Test
+	fun `enabled manual pipeline without a token is rejected`() {
+		val request = HttpRequest.newBuilder()
+			.uri(URI.create("http://127.0.0.1:$port/api/pipelines"))
+			.POST(HttpRequest.BodyPublishers.ofString("""{"name":"no-token","enabled":true,"triggers":["manual"],"actions":[]}"""))
+			.build()
+		assertEquals(400, client.send(request, HttpResponse.BodyHandlers.ofString()).statusCode())
+		assertEquals(1, pipelineService.getPipelines().size)
 	}
 }

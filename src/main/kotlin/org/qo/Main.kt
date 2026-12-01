@@ -40,15 +40,33 @@ fun main(args: Array<String>) {
 		queueCapacity = cfg.runner.queueCapacity,
 	)
 	ActionsDiscover.register(GithubPushEvent::class.java, DefaultGithubPreprocessor(pipelineService))
+	if (cfg.auth.casEnabled) {
+		require(cfg.auth.qapiBaseUrl.isNotBlank()) {
+			"[Auth] qapiBaseUrl must not be empty when CAS authentication is enabled."
+		}
+		require(cfg.auth.cacheTtlSeconds >= 0) {
+			"[Auth] cacheTtlSeconds must be non-negative."
+		}
+		require(cfg.auth.allowedUids.isNotEmpty() || cfg.auth.allowedUsernames.isNotEmpty()) {
+			"[Auth] allowedUids or allowedUsernames must be configured when CAS authentication is enabled."
+		}
+	}
 	if (cfg.webhook.enabled) {
 		require(cfg.webhook.githubSecret.isNotBlank()) {
 			"Webhook is enabled but githubSecret is missing or empty."
+		}
+		require(!cfg.instance.token.isNullOrBlank()) {
+			"[Instance] token is missing or empty. It is required to protect the management API."
 		}
 		logger.info { "Webhook enabled" }
 		WebHook(
 			pipelineService = pipelineService,
 			githubAuthenticator = GithubWebhookAuthenticator(cfg.webhook.githubSecret),
 			clusterConfig = cfg.cluster,
+			instanceToken = cfg.instance.token,
+			authConfig = cfg.auth,
+			webUiConfig = cfg.webUi,
+			casAuthenticator = if (cfg.auth.casEnabled) CasAuthenticator(cfg.auth) else null,
 		).runWebhookEndpoint(cfg.webhook)
 	}
 }

@@ -16,6 +16,37 @@ class Config {
 		val cluster: Cluster = Cluster(),
 		@SerialName("Remote")
 		val remotes: List<Remote> = emptyList(),
+		@SerialName("Instance")
+		val instance: Instance = Instance(),
+		@SerialName("Auth")
+		val auth: Auth = Auth(),
+		@SerialName("WebUI")
+		val webUi: WebUI = WebUI(),
+	)
+
+	@Serializable
+	data class Instance(
+		val token: String? = null,
+	)
+
+	@Serializable
+	data class Auth(
+		val casEnabled: Boolean = false,
+		val qapiBaseUrl: String = "https://api.qoriginal.vip",
+		val allowedUids: List<Long> = emptyList(),
+		val allowedUsernames: List<String> = emptyList(),
+		val allowInstanceTokenFallback: Boolean = true,
+		val cacheTtlSeconds: Long = 60,
+	)
+
+	@Serializable
+	data class WebUI(
+		val allowedOrigins: List<String> = listOf(
+			"https://orin.qoriginal.vip",
+			"http://localhost:5173",
+			"http://127.0.0.1:5173",
+		),
+		val allowAnyOrigin: Boolean = false,
 	)
 	@Serializable
 	data class Webhook(
@@ -53,5 +84,6 @@ class Config {
 		val name: String,
 		val url: String,
 		val token: String? = null,
+		val instanceToken: String? = null,
 	)
 }
