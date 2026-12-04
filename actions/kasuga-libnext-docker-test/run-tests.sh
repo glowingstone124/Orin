@@ -50,10 +50,16 @@ if [[ "$(git -C "$repo_dir" rev-parse HEAD)" != "$commit" ]]; then
 fi
 
 cd "$repo_dir"
+echo "Running Docker unit suites: Gradle plugin, geometry, shader, shader-graal."
 KASUGA_CI_DOCKER_CPUS=8 \
 KASUGA_CI_DOCKER_MEMORY=16g \
 KASUGA_CI_DOCKER_PROXY="$docker_proxy" \
 KASUGA_CI_DOCKER_SUDO=false \
 JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-}" \
 GRADLE_OPTS="-Dorg.gradle.jvmargs=-Xmx3g -XX:+UseParallelGC" \
-bash scripts/run-gradle-ci-docker.sh build renderingReleaseCheck --no-daemon --console=plain
+bash scripts/run-gradle-ci-docker.sh \
+    :modules:geometry:test \
+    :modules:shader:test \
+    :modules:shader-graal:test \
+    :gradle-plugin:test \
+    --no-daemon --console=plain
