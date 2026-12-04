@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repository="${ORIN_CONTEXT_GITHUB_FULLNAME:-}"
+commit="${ORIN_CONTEXT_GITHUB_AFTER:-}"
+ref="${ORIN_CONTEXT_GITHUB_REF:-}"
+host_proxy="${ORIN_CONTEXT_HOST_PROXY:-}"
+docker_proxy="${ORIN_CONTEXT_DOCKER_PROXY:-}"
+
+if [[ "$repository" != "glowingstone124/KasugaLibNext" ]]; then
+    echo "Unexpected repository: $repository" >&2
+    exit 2
+fi
+
+if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "Invalid push commit SHA." >&2
+    exit 2
+fi
+
+if [[ "$ref" != refs/heads/* && "$ref" != refs/tags/* ]]; then
+    echo "Unsupported push ref: $ref" >&2
+    exit 2
+fi
+
+repo_dir="$(mktemp -d -t kasuga-libnext-ci.XXXXXX)"
+trap 'rm -rf -- "$repo_dir"' EXIT
+
+git -C "$repo_dir" init --quiet
+git -C "$repo_dir" remote add origin "https://github.com/${repository}.git"
+if [[ -n "$host_proxy" ]]; then
+    git -C "$repo_dir" config http.proxy "$host_proxy"
+fi
+git -C "$repo_dir" fetch --quiet --depth=1 origin "$commit"
+git -C "$repo_dir" checkout --quiet --detach FETCH_HEAD
+
+if [[ "$(git -C "$repo_dir" rev-parse HEAD)" != "$commit" ]]; then
+    echo "Fetched commit does not match the push event." >&2
+    exit 3
+fi
+
+cd "$repo_dir"
+KASUGA_CI_DOCKER_CPUS=8 \
+KASUGA_CI_DOCKER_MEMORY=16g \
+KASUGA_CI_DOCKER_PROXY="$docker_proxy" \
+KASUGA_CI_DOCKER_SUDO=false \
+JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-}" \
+GRADLE_OPTS="-Dorg.gradle.jvmargs=-Xmx3g -XX:+UseParallelGC" \
+bash scripts/run-gradle-ci-docker.sh build renderingReleaseCheck --no-daemon --console=plain
