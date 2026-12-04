@@ -1,5 +1,6 @@
 package org.qo.cluster
 
+import org.qo.persistence.JobEventSink
 import java.nio.file.Path
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -23,8 +24,9 @@ data class JobInfo(
 	@Volatile var completedAt: Long? = null,
 	private val logLines: java.util.concurrent.CopyOnWriteArrayList<String> = java.util.concurrent.CopyOnWriteArrayList(),
 ) {
-	fun appendLog(line: String) {
+	fun appendLog(line: String): Int {
 		logLines.add(line)
+		return logLines.size
 	}
 
 	fun getLogs(): String = logLines.joinToString("\n")
@@ -32,7 +34,7 @@ data class JobInfo(
 	fun getLogLines(): List<String> = logLines.toList()
 }
 
-class JobRegistry {
+class JobRegistry(private val sink: JobEventSink? = null) {
 	private val jobs = ConcurrentHashMap<String, JobInfo>()
 
 	fun createJob(
@@ -48,6 +50,7 @@ class JobRegistry {
 			inputs = inputs,
 		)
 		jobs[id] = job
+		sink?.onJobCreated(job)
 		return job
 	}
 
@@ -64,15 +67,20 @@ class JobRegistry {
 		job.status = status
 		job.message = message
 		if (message != null) {
-			job.appendLog("[$status] $message")
+			val line = "[$status] $message"
+			val seq = job.appendLog(line)
+			sink?.onJobLogAppended(jobId, seq, line)
 		}
 		if (status == JobStatus.SUCCESS || status == JobStatus.FAILED) {
 			job.completedAt = System.currentTimeMillis()
 		}
+		sink?.onJobStatusChanged(jobId, status, message, job.completedAt)
 	}
 
 	fun appendLog(jobId: String, line: String) {
-		jobs[jobId]?.appendLog(line)
+		val job = jobs[jobId] ?: return
+		val seq = job.appendLog(line)
+		sink?.onJobLogAppended(jobId, seq, line)
 	}
 
 	fun allJobs(): List<JobInfo> = jobs.values.toList()

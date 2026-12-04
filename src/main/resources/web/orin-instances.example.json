@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "instances": [
+    { "name": "Node-Main", "url": "https://orin-1.internal.qoriginal.vip", "default": true },
+    { "name": "Node-Build", "url": "https://orin-2.internal.qoriginal.vip" }
+  ]
+}

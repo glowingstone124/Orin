@@ -15,6 +15,7 @@ import kotlin.script.experimental.jvmhost.BasicJvmScriptingHost
 import kotlin.script.experimental.jvmhost.createJvmCompilationConfigurationFromTemplate
 import org.qo.Config
 import org.qo.cluster.JobRegistry
+import org.qo.persistence.TestRunRepository
 import org.qo.pipeline.ActionExecutionContext
 import org.qo.systemUtils.SystemCmdExecutor
 
@@ -40,6 +41,7 @@ class KtsActionExecutor(
 	private val clusterConfig: Config.Cluster = Config.Cluster(),
 	private val remotes: List<Config.Remote> = emptyList(),
 	private val jobRegistry: JobRegistry? = null,
+	private val testRunRepository: TestRunRepository? = null,
 ) {
 	private val logger = KotlinLogging.logger("KtsActionExecutor")
 	private val host = BasicJvmScriptingHost()
@@ -58,6 +60,7 @@ class KtsActionExecutor(
 						clusterConfig = clusterConfig,
 						remotes = remotes,
 						jobRegistry = jobRegistry,
+						testRunRepository = testRunRepository,
 					),
 				)
 		}

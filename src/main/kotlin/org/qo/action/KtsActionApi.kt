@@ -4,6 +4,8 @@ import io.github.oshai.kotlinlogging.KLogger
 import org.qo.Config
 import org.qo.cluster.JobRegistry
 import org.qo.cluster.RemoteNode
+import org.qo.persistence.TestRun
+import org.qo.persistence.TestRunRepository
 import org.qo.pipeline.ActionExecutionContext
 import org.qo.systemUtils.ProgressLogger
 import org.qo.systemUtils.SystemCmdExecutor
@@ -17,6 +19,7 @@ class KtsActionApi(
 	private val clusterConfig: Config.Cluster = Config.Cluster(),
 	private val remotes: List<Config.Remote> = emptyList(),
 	private val jobRegistry: JobRegistry? = null,
+	private val testRunRepository: TestRunRepository? = null,
 ) {
 	data class CommandContext(
 		val pipeline: String,
@@ -37,6 +40,7 @@ class KtsActionApi(
 		val timedOut: Boolean,
 		val stdoutTruncated: Boolean,
 		val stderrTruncated: Boolean,
+		val durationMs: Long = 0L,
 		val context: CommandContext,
 	) {
 		val stdoutTrimmed: String
@@ -54,6 +58,12 @@ class KtsActionApi(
 			return this
 		}
 	}
+
+	/**
+	 * Test-result upload API for user-orchestrated tests. Available in every KTS action:
+	 * run whatever tool the script needs, then report the aggregate outcome.
+	 */
+	val testing: TestingApi by lazy { TestingApi(testRunRepository, executionContext) }
 
 	fun log(message: String) {
 		logger.info { message }
@@ -73,6 +83,7 @@ class KtsActionApi(
 	): CommandResult {
 		logger.info { "Starting bash command for action=${executionContext.actionName}" }
 		val env = executionContext.environmentVariables(context)
+		val startedAt = System.currentTimeMillis()
 		val result = sys.executeByBash(
 			cmd = command,
 			environment = env,
@@ -100,6 +111,7 @@ class KtsActionApi(
 			timedOut = result.timedOut,
 			stdoutTruncated = result.stdoutTruncated,
 			stderrTruncated = result.stderrTruncated,
+			durationMs = System.currentTimeMillis() - startedAt,
 			context = commandContext(context),
 		)
 	}
@@ -110,6 +122,7 @@ class KtsActionApi(
 	): CommandResult {
 		val resolvedScript = resolveScriptPath(scriptPath)
 		val env = executionContext.environmentVariables(context)
+		val startedAt = System.currentTimeMillis()
 		val result = sys.executeBinary(
 			cmd = arrayOf("bash", resolvedScript.fileName.toString()),
 			environment = env,
@@ -126,6 +139,7 @@ class KtsActionApi(
 			timedOut = result.timedOut,
 			stdoutTruncated = result.stdoutTruncated,
 			stderrTruncated = result.stderrTruncated,
+			durationMs = System.currentTimeMillis() - startedAt,
 			context = commandContext(context),
 		)
 	}
@@ -190,6 +204,64 @@ class KtsActionApi(
 			"Shell script not found: $resolved"
 		}
 		return resolved
+	}
+
+	class TestingApi(
+		private val repository: TestRunRepository?,
+		private val executionContext: ActionExecutionContext,
+	) {
+		/**
+		 * Uploads an aggregate test result. Valid statuses: PASSED, FAILED, ERROR.
+		 * Repository/ref/commit are filled from the triggering push event when present.
+		 */
+		fun submit(
+			status: String,
+			durationMs: Long,
+			exitCode: Int? = null,
+			command: String? = null,
+			summary: String? = null,
+		) {
+			val store = repository
+				?: throw IllegalStateException("Test result storage is not configured; cannot submit test results.")
+			val normalized = status.trim().uppercase()
+			require(normalized in TestRun.VALID_STATUSES) {
+				"Invalid test status '$status'. Use one of ${TestRun.VALID_STATUSES}."
+			}
+			val pipelineContext = executionContext.pipelineContext
+			val event = pipelineContext.githubPushEvent
+			store.insert(
+				TestRun(
+					id = 0L,
+					jobId = pipelineContext.jobId,
+					pipelineName = pipelineContext.pipeline.name,
+					repository = event?.repository?.name ?: "",
+					ref = event?.ref,
+					commitSha = event?.after ?: "",
+					status = normalized,
+					exitCode = exitCode,
+					durationMs = durationMs,
+					command = command ?: "",
+					summary = summary,
+					createdAt = System.currentTimeMillis(),
+				)
+			)
+		}
+
+		/** Derives status/exit code/command from a [CommandResult] and uploads it. */
+		fun submitFrom(result: CommandResult, durationMs: Long = result.durationMs, summary: String? = null) {
+			val status = when {
+				result.timedOut -> TestRun.STATUS_ERROR
+				result.success -> TestRun.STATUS_PASSED
+				else -> TestRun.STATUS_FAILED
+			}
+			submit(
+				status = status,
+				durationMs = durationMs,
+				exitCode = result.exitCode,
+				command = result.command,
+				summary = summary,
+			)
+		}
 	}
 
 	private fun commandContext(extra: Map<String, String>): CommandContext {

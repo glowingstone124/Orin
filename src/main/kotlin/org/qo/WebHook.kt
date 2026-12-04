@@ -31,6 +31,14 @@ import io.ktor.util.AttributeKey
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import org.qo.cluster.JobStatus
+import org.qo.persistence.ActionRunRecord
+import org.qo.persistence.ActionRunRepository
+import org.qo.persistence.CodeStatsRecord
+import org.qo.persistence.CodeStatsRepository
+import org.qo.persistence.JobRepository
+import org.qo.persistence.StoredJob
+import org.qo.persistence.TestRun
+import org.qo.persistence.TestRunRepository
 import org.qo.pipeline.PipelineService
 import java.net.URI
 
@@ -85,7 +93,11 @@ class WebHook(
 		private val authConfig: Config.Auth = Config.Auth(),
 		private val webUiConfig: Config.WebUI = Config.WebUI(),
 		private val casAuthenticator: CasAuthenticator? = null,
-) {
+		private val jobRepository: JobRepository? = null,
+		private val testRunRepository: TestRunRepository? = null,
+		private val codeStatsRepository: CodeStatsRepository? = null,
+		private val actionRunRepository: ActionRunRepository? = null,
+	) {
 	private val gson = Gson()
 	private val logger = KotlinLogging.logger("WebHook")
 
@@ -246,6 +258,11 @@ class WebHook(
 							"triggers" to p.triggers,
 							"hasManualToken" to !p.manualToken.isNullOrBlank(),
 							"actions" to p.actions,
+							"autoTest" to p.autoTest,
+							"codeStats" to p.codeStats,
+							"testTool" to p.testTool,
+							"testCommand" to p.testCommand,
+							"testAction" to p.testAction,
 							"metrics" to metrics.byPipeline[p.name],
 						)
 					}
@@ -268,17 +285,37 @@ class WebHook(
 						"triggers" to pipeline.triggers,
 						"hasManualToken" to !pipeline.manualToken.isNullOrBlank(),
 						"actions" to pipeline.actions,
+						"autoTest" to pipeline.autoTest,
+						"codeStats" to pipeline.codeStats,
+						"testTool" to pipeline.testTool,
+						"testCommand" to pipeline.testCommand,
+						"testAction" to pipeline.testAction,
 						"metrics" to metrics.byPipeline[name],
 					)
 					call.respond(HttpStatusCode.OK, gson.toJson(responseMap))
 				}
 				post("/api/pipelines") {
 					val receivedBody = call.receiveLimitedText(cfg.maxRequestBytes) ?: ""
-					val pipeline = runCatching { gson.fromJson(receivedBody, Config.Pipeline::class.java) }.getOrNull()
-					if (pipeline == null || pipeline.name.isBlank()) {
+					// Parse through the payload shape so missing optional fields stay null
+					// instead of bypassing Kotlin defaults (Gson reflection).
+					val payload = runCatching { gson.fromJson(receivedBody, PipelineUpdatePayload::class.java) }.getOrNull()
+					if (payload == null || payload.name.isBlank()) {
 						call.respond(HttpStatusCode.BadRequest, "Invalid pipeline payload.")
 						return@post
 					}
+					val pipeline = Config.Pipeline(
+						name = payload.name,
+						enabled = payload.enabled,
+						repository = payload.repository,
+						triggers = payload.triggers,
+						manualToken = payload.manualToken?.takeIf { it.isNotBlank() },
+						actions = payload.actions,
+						autoTest = payload.autoTest,
+						codeStats = payload.codeStats,
+						testTool = payload.testTool ?: "auto",
+						testCommand = payload.testCommand,
+						testAction = payload.testAction,
+					)
 					val created = try {
 						pipelineService.addPipeline(pipeline)
 					} catch (e: IllegalArgumentException) {
@@ -318,6 +355,11 @@ class WebHook(
 						triggers = payload.triggers,
 						manualToken = resolvedManualToken,
 						actions = payload.actions,
+						autoTest = payload.autoTest,
+						codeStats = payload.codeStats,
+						testTool = payload.testTool ?: "auto",
+						testCommand = payload.testCommand,
+						testAction = payload.testAction,
 					)
 					val updated = try {
 						pipelineService.updatePipeline(name, pipeline)
@@ -424,24 +466,16 @@ class WebHook(
 					call.respond(HttpStatusCode.OK, gson.toJson(mapOf("message" to "Action $name deleted.")))
 				}
 				get("/api/jobs") {
-					val jobsList = pipelineService.jobRegistry.allJobs()
+					val registryJobs = pipelineService.jobRegistry.allJobs()
 						.sortedByDescending { it.createdAt }
-						.map { job ->
-							val duration = job.completedAt?.let { it - job.createdAt }
-							mapOf(
-								"id" to job.id,
-								"pipelineName" to job.pipelineName,
-								"trigger" to job.trigger,
-								"inputs" to job.inputs,
-								"status" to job.status.name,
-								"message" to job.message,
-								"artifacts" to job.artifacts.keys.toList(),
-								"createdAt" to job.createdAt,
-								"completedAt" to job.completedAt,
-								"durationMs" to duration,
-							)
-						}
-					call.respond(HttpStatusCode.OK, gson.toJson(jobsList))
+						.map { job -> jobMap(job, includeLogs = false) }
+					val historyJobs = jobRepository?.listJobs(limit = 200).orEmpty()
+						.map { job -> storedJobMap(job) }
+					// Registry holds live jobs; the database holds history. Same id: registry wins.
+					val merged = (registryJobs + historyJobs)
+						.distinctBy { it["id"] }
+						.sortedByDescending { (it["createdAt"] as? Long) ?: 0L }
+					call.respond(HttpStatusCode.OK, gson.toJson(merged))
 				}
 				get("/api/jobs/{jobId}") {
 					val jobId = call.parameters["jobId"]
@@ -450,25 +484,20 @@ class WebHook(
 						return@get
 					}
 					val job = pipelineService.jobRegistry.getJob(jobId)
-					if (job == null) {
+					if (job != null) {
+						val response = jobMap(job, includeLogs = true).toMutableMap()
+						response["actionRuns"] = actionRunListPayload(jobId)
+						call.respond(HttpStatusCode.OK, gson.toJson(response))
+						return@get
+					}
+					val stored = jobRepository?.getJob(jobId)
+					if (stored == null) {
 						call.respond(HttpStatusCode.NotFound, "Job $jobId not found.")
 						return@get
 					}
-					val duration = job.completedAt?.let { it - job.createdAt }
-					val responseMap = mapOf(
-						"id" to job.id,
-						"pipelineName" to job.pipelineName,
-						"trigger" to job.trigger,
-						"inputs" to job.inputs,
-						"status" to job.status.name,
-						"message" to job.message,
-						"artifacts" to job.artifacts.keys.toList(),
-						"createdAt" to job.createdAt,
-						"completedAt" to job.completedAt,
-						"durationMs" to duration,
-						"logs" to job.getLogs(),
-					)
-					call.respond(HttpStatusCode.OK, gson.toJson(responseMap))
+					val storedResponse = storedJobMap(stored, logs = jobRepository?.getLogLines(jobId)?.joinToString("\n")).toMutableMap()
+					storedResponse["actionRuns"] = actionRunListPayload(jobId)
+					call.respond(HttpStatusCode.OK, gson.toJson(storedResponse))
 				}
 				get("/api/jobs/{jobId}/logs") {
 					val jobId = call.parameters["jobId"]
@@ -477,16 +506,83 @@ class WebHook(
 						return@get
 					}
 					val job = pipelineService.jobRegistry.getJob(jobId)
-					if (job == null) {
+					if (job != null) {
+						val responseMap = mapOf(
+							"jobId" to job.id,
+							"logs" to job.getLogs(),
+							"logLines" to job.getLogLines(),
+						)
+						call.respond(HttpStatusCode.OK, gson.toJson(responseMap))
+						return@get
+					}
+					val stored = jobRepository?.getJob(jobId)
+					if (stored == null) {
 						call.respond(HttpStatusCode.NotFound, "Job $jobId not found.")
 						return@get
 					}
+					val logLines = jobRepository?.getLogLines(jobId).orEmpty()
 					val responseMap = mapOf(
-						"jobId" to job.id,
-						"logs" to job.getLogs(),
-						"logLines" to job.getLogLines(),
+						"jobId" to stored.id,
+						"logs" to logLines.joinToString("\n"),
+						"logLines" to logLines,
 					)
 					call.respond(HttpStatusCode.OK, gson.toJson(responseMap))
+				}
+				get("/api/tests") {
+					val repository = testRunRepository
+					if (repository == null) {
+						call.respond(HttpStatusCode.OK, gson.toJson(emptyList<TestRun>()))
+						return@get
+					}
+					val pipeline = call.request.queryParameters["pipeline"]
+					val repo = call.request.queryParameters["repository"]
+					val limit = call.request.queryParameters["limit"]?.toIntOrNull()?.coerceIn(1, 500) ?: 50
+					val offset = call.request.queryParameters["offset"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+					val runs = repository.list(pipeline = pipeline, repository = repo, limit = limit, offset = offset)
+						.map { testRunMap(it) }
+					call.respond(HttpStatusCode.OK, gson.toJson(runs))
+				}
+				get("/api/tests/{id}") {
+					val repository = testRunRepository
+					val id = call.parameters["id"]?.toLongOrNull()
+					if (id == null) {
+						call.respond(HttpStatusCode.BadRequest, "Missing or invalid test run id.")
+						return@get
+					}
+					val run = repository?.get(id)
+					if (run == null) {
+						call.respond(HttpStatusCode.NotFound, "Test run $id not found.")
+						return@get
+					}
+					call.respond(HttpStatusCode.OK, gson.toJson(testRunMap(run)))
+				}
+				get("/api/code-stats") {
+					val repository = codeStatsRepository
+					if (repository == null) {
+						call.respond(HttpStatusCode.OK, gson.toJson(emptyList<CodeStatsRecord>()))
+						return@get
+					}
+					val pipeline = call.request.queryParameters["pipeline"]
+					val repo = call.request.queryParameters["repository"]
+					val limit = call.request.queryParameters["limit"]?.toIntOrNull()?.coerceIn(1, 500) ?: 50
+					val offset = call.request.queryParameters["offset"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+					val stats = repository.list(pipeline = pipeline, repository = repo, limit = limit, offset = offset)
+						.map { codeStatsMap(it) }
+					call.respond(HttpStatusCode.OK, gson.toJson(stats))
+				}
+				get("/api/code-stats/{id}") {
+					val repository = codeStatsRepository
+					val id = call.parameters["id"]?.toLongOrNull()
+					if (id == null) {
+						call.respond(HttpStatusCode.BadRequest, "Missing or invalid code stats id.")
+						return@get
+					}
+					val record = repository?.get(id)
+					if (record == null) {
+						call.respond(HttpStatusCode.NotFound, "Code stats record $id not found.")
+						return@get
+					}
+					call.respond(HttpStatusCode.OK, gson.toJson(codeStatsMap(record)))
 				}
 				get("/api/jobs/{jobId}/artifacts/{artifactName}") {
 					val jobId = call.parameters["jobId"]
@@ -679,6 +775,90 @@ class WebHook(
 		call.respondFile(artifactPath.toFile())
 	}
 
+	private fun jobMap(job: org.qo.cluster.JobInfo, includeLogs: Boolean): Map<String, Any?> {
+		val duration = job.completedAt?.let { it - job.createdAt }
+		val map = linkedMapOf<String, Any?>(
+			"id" to job.id,
+			"pipelineName" to job.pipelineName,
+			"trigger" to job.trigger,
+			"inputs" to job.inputs,
+			"status" to job.status.name,
+			"message" to job.message,
+			"artifacts" to job.artifacts.keys.toList(),
+			"createdAt" to job.createdAt,
+			"completedAt" to job.completedAt,
+			"durationMs" to duration,
+		)
+		if (includeLogs) {
+			map["logs"] = job.getLogs()
+		}
+		return map
+	}
+
+	private fun storedJobMap(job: StoredJob, logs: String? = null): Map<String, Any?> {
+		val duration = job.completedAt?.let { it - job.createdAt }
+		val map = linkedMapOf<String, Any?>(
+			"id" to job.id,
+			"pipelineName" to job.pipelineName,
+			"trigger" to job.trigger,
+			"inputs" to job.inputs,
+			"status" to job.status,
+			"message" to job.message,
+			"artifacts" to emptyList<String>(),
+			"createdAt" to job.createdAt,
+			"completedAt" to job.completedAt,
+			"durationMs" to duration,
+		)
+		if (logs != null) {
+			map["logs"] = logs
+		}
+		return map
+	}
+
+	private fun testRunMap(run: TestRun): Map<String, Any?> = linkedMapOf(
+		"id" to run.id,
+		"jobId" to run.jobId,
+		"pipelineName" to run.pipelineName,
+		"repository" to run.repository,
+		"ref" to run.ref,
+		"commitSha" to run.commitSha,
+		"status" to run.status,
+		"exitCode" to run.exitCode,
+		"durationMs" to run.durationMs,
+		"command" to run.command,
+		"summary" to run.summary,
+		"createdAt" to run.createdAt,
+	)
+
+	private fun codeStatsMap(record: CodeStatsRecord): Map<String, Any?> = linkedMapOf(
+		"id" to record.id,
+		"jobId" to record.jobId,
+		"pipelineName" to record.pipelineName,
+		"repository" to record.repository,
+		"ref" to record.ref,
+		"commitSha" to record.commitSha,
+		"totalLines" to record.totalLines,
+		"fileCount" to record.fileCount,
+		"languageBreakdown" to record.languageBreakdown,
+		"createdAt" to record.createdAt,
+	)
+
+	private fun actionRunListPayload(jobId: String): List<Map<String, Any?>> =
+		actionRunRepository?.listForJob(jobId)?.map { run -> actionRunMap(run) }.orEmpty()
+
+	private fun actionRunMap(run: ActionRunRecord): Map<String, Any?> = linkedMapOf(
+		"id" to run.id,
+		"jobId" to run.jobId,
+		"pipelineName" to run.pipelineName,
+		"actionName" to run.actionName,
+		"actionIndex" to run.actionIndex,
+		"status" to run.status,
+		"error" to run.error,
+		"startedAt" to run.startedAt,
+		"completedAt" to run.completedAt,
+		"durationMs" to run.durationMs,
+	)
+
 	fun runWebhookEndpoint(cfg: Config.Webhook) {
 		requireNotNull(githubAuthenticator) {
 			"Github webhook authentication must be configured before starting the endpoint."
@@ -782,6 +962,11 @@ class WebHook(
 		val manualToken: String? = null,
 		val clearManualToken: Boolean = false,
 		val actions: List<String> = emptyList(),
+		val autoTest: Boolean = false,
+		val codeStats: Boolean = false,
+		val testTool: String? = null,
+		val testCommand: String? = null,
+		val testAction: String? = null,
 	)
 
 	sealed interface RequestPrincipal {

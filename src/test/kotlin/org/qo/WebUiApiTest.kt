@@ -383,7 +383,7 @@ class WebUiApiTest {
 			return rawClient.send(builder.build(), HttpResponse.BodyHandlers.ofString())
 		}
 
-		for (path in listOf("/api/status", "/api/pipelines/test-pipeline", "/api/actions", "/api/jobs")) {
+		for (path in listOf("/api/status", "/api/pipelines/test-pipeline", "/api/actions", "/api/jobs", "/api/tests", "/api/code-stats")) {
 			assertEquals(401, status(path).statusCode(), path)
 			assertEquals(401, status(path, token = "wrong").statusCode(), path)
 			assertEquals(200, status(path, token = instanceToken).statusCode(), path)

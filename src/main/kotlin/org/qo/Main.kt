@@ -3,12 +3,18 @@ package org.qo
 import com.akuleshov7.ktoml.Toml
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.serialization.decodeFromString
+import org.qo.action.DefaultGithubPreprocessor
+import org.qo.git.GitService
+import org.qo.persistence.ActionRunRepository
+import org.qo.persistence.CodeStatsRepository
+import org.qo.persistence.Database
+import org.qo.persistence.JobRepository
+import org.qo.persistence.TestRunRepository
+import org.qo.pipeline.PipelineService
+import org.qo.systemUtils.SystemCmdExecutor
 import org.qo.systemUtils.Util
 import java.nio.file.Files
 import java.nio.file.Paths
-import org.qo.action.DefaultGithubPreprocessor
-import org.qo.pipeline.PipelineService
-import org.qo.systemUtils.SystemCmdExecutor
 import java.time.Duration
 
 private val logger = KotlinLogging.logger("Main")
@@ -29,6 +35,41 @@ fun main(args: Array<String>) {
 				"Manual trigger authentication is not configured for pipeline ${pipeline.name}."
 			}
 		}
+	cfg.pipelines
+		.filter { it.enabled && it.autoTest }
+		.forEach { pipeline ->
+			val tool = pipeline.testTool.trim().lowercase().ifBlank { "auto" }
+			require(tool in PipelineService.TEST_TOOLS) {
+				"Pipeline ${pipeline.name} has invalid testTool '$tool'."
+			}
+			if (tool == "custom") {
+				require(!pipeline.testCommand.isNullOrBlank()) {
+					"Pipeline ${pipeline.name} uses testTool=custom but testCommand is missing."
+				}
+			}
+			if (tool == "action") {
+				require(!pipeline.testAction.isNullOrBlank()) {
+					"Pipeline ${pipeline.name} uses testTool=action but testAction is missing."
+				}
+			}
+		}
+	if (cfg.pipelines.any { it.enabled && it.autoTest } && !Util.hasGit()) {
+		logger.warn { "Git not found. Auto test jobs require the git CLI and will fail until it is installed." }
+	}
+	val workspaceRoot = Paths.get("").toAbsolutePath().normalize()
+	val persistenceReady = Database.init(cfg.database.path)
+	val jobRepository = if (persistenceReady) JobRepository(cfg.database.retentionDays) else null
+	val testRunRepository = if (persistenceReady) TestRunRepository() else null
+	val codeStatsRepository = if (persistenceReady) CodeStatsRepository() else null
+	val actionRunRepository = if (persistenceReady) ActionRunRepository() else null
+	val gitService = GitService(
+		executor = SystemCmdExecutor(
+			timeout = Duration.ofSeconds(cfg.runner.actionTimeoutSeconds),
+			maxOutputBytes = cfg.runner.maxOutputBytes,
+		),
+		reposRoot = workspaceRoot.resolve("repos"),
+		token = cfg.git.token,
+	)
 	val pipelineService = PipelineService(
 		pipelines = cfg.pipelines,
 		systemCmdExecutor = SystemCmdExecutor(
@@ -37,7 +78,12 @@ fun main(args: Array<String>) {
 		),
 		clusterConfig = cfg.cluster,
 		remotes = cfg.remotes,
+		jobRegistry = org.qo.cluster.JobRegistry(jobRepository),
 		queueCapacity = cfg.runner.queueCapacity,
+		gitService = gitService,
+		testRunRepository = testRunRepository,
+		codeStatsRepository = codeStatsRepository,
+		actionRunRepository = actionRunRepository,
 	)
 	ActionsDiscover.register(GithubPushEvent::class.java, DefaultGithubPreprocessor(pipelineService))
 	if (cfg.auth.casEnabled) {
@@ -67,6 +113,10 @@ fun main(args: Array<String>) {
 			authConfig = cfg.auth,
 			webUiConfig = cfg.webUi,
 			casAuthenticator = if (cfg.auth.casEnabled) CasAuthenticator(cfg.auth) else null,
+			jobRepository = jobRepository,
+			testRunRepository = testRunRepository,
+			codeStatsRepository = codeStatsRepository,
+			actionRunRepository = actionRunRepository,
 		).runWebhookEndpoint(cfg.webhook)
 	}
 }

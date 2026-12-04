@@ -1,6 +1,12 @@
 package org.qo
 
+import org.qo.cluster.JobStatus
+import org.qo.git.GitService
+import org.qo.persistence.ActionRunRepository
+import org.qo.persistence.Database
+import org.qo.persistence.TestRunRepository
 import org.qo.pipeline.PipelineService
+import org.qo.systemUtils.SystemCmdExecutor
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.io.path.createDirectories
@@ -299,6 +305,160 @@ class PipelineServiceTest {
 				?.readLines()?.size == 2
 		}
 	}
+
+	// 宿主机限制：以下测试需要 git CLI；远程仓库使用本地 file:// 路径，无网络访问。
+	@Test
+	fun `auto test job runs in parallel with deploy and records action runs`() {
+		val dbDir = Files.createTempDirectory("orin-autotest-db")
+		val workspaceRoot = Files.createTempDirectory("orin-autotest-workspace")
+		val origin = Files.createTempDirectory("orin-autotest-origin")
+		Database.init(dbDir.resolve("orin.db").toString())
+		try {
+			runGit(origin, "git init -b main")
+			runGit(origin, "git config user.email test@example.com")
+			runGit(origin, "git config user.name test")
+			origin.resolve("README.md").writeText("hello\n")
+			runGit(origin, "git add -A")
+			runGit(origin, "git commit -m init")
+			val sha = runGit(origin, "git rev-parse HEAD").trim()
+
+			val testMarker = workspaceRoot.resolve("test-marker.txt")
+			val deployMarker = workspaceRoot.resolve("deploy-marker.txt")
+			createShellAction(workspaceRoot, "deploy") { "touch \"$deployMarker\"" }
+			val testRunRepository = TestRunRepository()
+			val actionRunRepository = ActionRunRepository()
+			val service = PipelineService(
+				pipelines = listOf(
+					Config.Pipeline(
+						name = "ci",
+						repository = "Orin",
+						triggers = listOf(PipelineService.GITHUB_PUSH_TRIGGER),
+						actions = listOf("deploy"),
+						autoTest = true,
+						testTool = "custom",
+						testCommand = "touch \"$testMarker\"",
+					)
+				),
+				workspaceRoot = workspaceRoot,
+				gitService = GitService(SystemCmdExecutor(), workspaceRoot.resolve("repos")),
+				testRunRepository = testRunRepository,
+				actionRunRepository = actionRunRepository,
+				cloneUrlResolver = { origin.toUri().toString() },
+			)
+
+			val event = pushEvent(after = sha)
+			val submissions = service.enqueueGithubPush(event)
+			assertEquals(1, submissions.size)
+
+			waitUntil { deployMarker.toFile().exists() }
+			waitUntil { testMarker.toFile().exists() }
+
+			val testJob = service.jobRegistry.allJobs().first { it.trigger == PipelineService.AUTO_TEST_TRIGGER }
+			val deployJob = service.jobRegistry.allJobs().first { it.trigger == PipelineService.GITHUB_PUSH_TRIGGER }
+			waitUntil { testJob.status == JobStatus.SUCCESS }
+			waitUntil { deployJob.status == JobStatus.SUCCESS }
+
+			val runs = testRunRepository.list()
+			assertEquals(1, runs.size)
+			assertEquals("PASSED", runs.single().status)
+			assertEquals(sha, runs.single().commitSha)
+			assertEquals("Orin", runs.single().repository)
+			assertEquals(testJob.id, runs.single().jobId)
+
+			val deployActions = actionRunRepository.listForJob(deployJob.id)
+			assertEquals(1, deployActions.size)
+			assertEquals("SUCCESS", deployActions.single().status)
+		} finally {
+			Database.close()
+			dbDir.toFile().deleteRecursively()
+		}
+	}
+
+	@Test
+	fun `kts test action uploads results through the orin testing api`() {
+		val dbDir = Files.createTempDirectory("orin-upload-db")
+		val workspaceRoot = Files.createTempDirectory("orin-upload-workspace")
+		val origin = Files.createTempDirectory("orin-upload-origin")
+		Database.init(dbDir.resolve("orin.db").toString())
+		try {
+			runGit(origin, "git init -b main")
+			runGit(origin, "git config user.email test@example.com")
+			runGit(origin, "git config user.name test")
+			origin.resolve("README.md").writeText("hello\n")
+			runGit(origin, "git add -A")
+			runGit(origin, "git commit -m init")
+			val sha = runGit(origin, "git rev-parse HEAD").trim()
+
+			createKtsAction(
+				workspaceRoot = workspaceRoot,
+				actionName = "test-upload",
+				expose = listOf("pipeline", "paths"),
+				script = """
+					val result = orin.executeByBash("true")
+					orin.testing.submit(status = "PASSED", durationMs = 7L, exitCode = 0, command = "true", summary = "all good")
+				""".trimIndent()
+			)
+			val testRunRepository = TestRunRepository()
+			val service = PipelineService(
+				pipelines = listOf(
+					Config.Pipeline(
+						name = "ci",
+						repository = "Orin",
+						triggers = listOf(PipelineService.GITHUB_PUSH_TRIGGER),
+						actions = emptyList(),
+						autoTest = true,
+						testTool = "action",
+						testAction = "test-upload",
+					)
+				),
+				workspaceRoot = workspaceRoot,
+				gitService = GitService(SystemCmdExecutor(), workspaceRoot.resolve("repos")),
+				testRunRepository = testRunRepository,
+				cloneUrlResolver = { origin.toUri().toString() },
+			)
+
+			service.enqueueGithubPush(pushEvent(after = sha))
+
+			val testJob = service.jobRegistry.allJobs().first { it.trigger == PipelineService.AUTO_TEST_TRIGGER }
+			waitUntil { testJob.status == JobStatus.SUCCESS }
+
+			val runs = testRunRepository.list()
+			assertEquals(1, runs.size)
+			assertEquals("PASSED", runs.single().status)
+			assertEquals("all good", runs.single().summary)
+			assertEquals("Orin", runs.single().repository)
+			assertEquals("refs/heads/main", runs.single().ref)
+			assertEquals(sha, runs.single().commitSha)
+			assertEquals(testJob.id, runs.single().jobId)
+		} finally {
+			Database.close()
+			dbDir.toFile().deleteRecursively()
+		}
+	}
+
+	private fun runGit(directory: Path, command: String): String {
+		val process = ProcessBuilder("bash", "-c", command)
+			.directory(directory.toFile())
+			.redirectErrorStream(true)
+			.start()
+		val output = process.inputStream.readBytes().toString(Charsets.UTF_8)
+		assertEquals(0, process.waitFor(), "command '$command' failed: $output")
+		return output
+	}
+
+	private fun pushEvent(after: String? = null): GithubPushEvent =
+		GithubPushEvent(
+			repository = GithubPushEvent.Repository("Orin", "owner/orin"),
+			commits = listOf(
+				GithubPushEvent.Commit(
+					message = "Update",
+					author = GithubPushEvent.Commit.Author("alice")
+				)
+			),
+			sender = GithubPushEvent.Sender("alice"),
+			ref = "refs/heads/main",
+			after = after,
+		)
 
 	private fun waitUntil(condition: () -> Boolean) {
 		val deadline = System.nanoTime() + 5_000_000_000L

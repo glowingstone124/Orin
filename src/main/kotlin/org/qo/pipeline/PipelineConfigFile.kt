@@ -33,6 +33,17 @@ object PipelineConfigFile {
 			sb.append("triggers = ${tomlStringArray(pipeline.triggers)}\n")
 			pipeline.manualToken?.let { sb.append("manualToken = ${tomlString(it)}\n") }
 			sb.append("actions = ${tomlStringArray(pipeline.actions)}\n")
+			if (pipeline.autoTest) {
+				sb.append("autoTest = true\n")
+				if (pipeline.testTool.trim().lowercase() != "auto") {
+					sb.append("testTool = ${tomlString(pipeline.testTool)}\n")
+				}
+				pipeline.testCommand?.let { sb.append("testCommand = ${tomlString(it)}\n") }
+				pipeline.testAction?.let { sb.append("testAction = ${tomlString(it)}\n") }
+			}
+			if (pipeline.codeStats) {
+				sb.append("codeStats = true\n")
+			}
 		}
 		return sb.toString()
 	}

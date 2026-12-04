@@ -8,6 +8,14 @@ import org.qo.GithubPushEvent
 import org.qo.action.ActionLoader
 import org.qo.action.KtsActionExecutor
 import org.qo.action.LoadedAction
+import org.qo.git.CodeStatsCollector
+import org.qo.git.GitService
+import org.qo.persistence.ActionRunRecord
+import org.qo.persistence.ActionRunRepository
+import org.qo.persistence.CodeStatsRecord
+import org.qo.persistence.CodeStatsRepository
+import org.qo.persistence.TestRun
+import org.qo.persistence.TestRunRepository
 import org.qo.secureEquals
 import org.qo.systemUtils.SystemCmdExecutor
 import org.qo.cluster.JobRegistry
@@ -25,6 +33,12 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
+internal sealed interface TestExecution {
+	data class Command(val command: String) : TestExecution
+	data class Action(val actionName: String) : TestExecution
+	data object None : TestExecution
+}
+
 class PipelineService(
 	private val pipelines: List<Config.Pipeline>,
 	private val workspaceRoot: Path = Paths.get("").toAbsolutePath().normalize(),
@@ -32,18 +46,26 @@ class PipelineService(
 	private val clusterConfig: Config.Cluster = Config.Cluster(),
 	private val remotes: List<Config.Remote> = emptyList(),
 	val jobRegistry: JobRegistry = JobRegistry(),
+	val queueCapacity: Int = 100,
+	private val gitService: GitService? = null,
+	private val testRunRepository: TestRunRepository? = null,
+	private val codeStatsRepository: CodeStatsRepository? = null,
+	private val actionRunRepository: ActionRunRepository? = null,
 	private val ktsActionExecutor: KtsActionExecutor = KtsActionExecutor(
 		systemCmdExecutor = systemCmdExecutor,
 		clusterConfig = clusterConfig,
 		remotes = remotes,
 		jobRegistry = jobRegistry,
+		testRunRepository = testRunRepository,
 	),
-	val queueCapacity: Int = 100,
+	private val cloneUrlResolver: (String) -> String = { fullName -> "https://github.com/$fullName.git" },
 ) {
 	private val logger = KotlinLogging.logger("PipelineService")
 	private val actionLoader = ActionLoader(workspaceRoot.resolve("actions"))
+	private val codeStatsCollector = CodeStatsCollector()
 	private val submissionSequence = AtomicLong()
 	private val runner: ThreadPoolExecutor
+	private val testRunner: ThreadPoolExecutor
 	private val pipelineList = java.util.concurrent.CopyOnWriteArrayList<Config.Pipeline>(pipelines)
 
 	init {
@@ -56,6 +78,17 @@ class PipelineService(
 			ArrayBlockingQueue(queueCapacity),
 			ThreadFactory { runnable ->
 				Thread(runnable, "orin-pipeline-runner").apply { isDaemon = true }
+			},
+			ThreadPoolExecutor.AbortPolicy(),
+		)
+		testRunner = ThreadPoolExecutor(
+			1,
+			1,
+			0L,
+			TimeUnit.MILLISECONDS,
+			ArrayBlockingQueue(queueCapacity),
+			ThreadFactory { runnable ->
+				Thread(runnable, "orin-auto-test-runner").apply { isDaemon = true }
 			},
 			ThreadPoolExecutor.AbortPolicy(),
 		)
@@ -83,20 +116,22 @@ class PipelineService(
 	private val configLock = Any()
 
 	fun addPipeline(pipeline: Config.Pipeline): Boolean = synchronized(configLock) {
-		validatePipeline(pipeline)
-		if (pipelineList.any { it.name == pipeline.name }) return false
-		commitPipelineChange { pipelineList.add(pipeline) }
+		val normalized = normalizePipeline(pipeline)
+		validatePipeline(normalized)
+		if (pipelineList.any { it.name == normalized.name }) return false
+		commitPipelineChange { pipelineList.add(normalized) }
 		true
 	}
 
 	fun updatePipeline(name: String, pipeline: Config.Pipeline): Boolean = synchronized(configLock) {
-		validatePipeline(pipeline)
+		val normalized = normalizePipeline(pipeline)
+		validatePipeline(normalized)
 		val idx = pipelineList.indexOfFirst { it.name == name }
 		if (idx < 0) return false
-		require(pipeline.name == name || pipelineList.none { it.name == pipeline.name }) {
-			"Pipeline ${pipeline.name} already exists."
+		require(normalized.name == name || pipelineList.none { it.name == normalized.name }) {
+			"Pipeline ${normalized.name} already exists."
 		}
-		commitPipelineChange { pipelineList[idx] = pipeline }
+		commitPipelineChange { pipelineList[idx] = normalized }
 		true
 	}
 
@@ -112,7 +147,30 @@ class PipelineService(
 		require(!pipeline.enabled || !pipeline.triggers.contains(MANUAL_TRIGGER) || !pipeline.manualToken.isNullOrBlank()) {
 			"Manual trigger authentication is not configured for pipeline ${pipeline.name}."
 		}
+		if (pipeline.enabled && pipeline.autoTest) {
+			val tool = pipeline.testTool.trim().lowercase().ifBlank { "auto" }
+			require(tool in TEST_TOOLS) {
+				"Pipeline ${pipeline.name} has invalid testTool '$tool'. Supported: ${TEST_TOOLS.joinToString(", ")}."
+			}
+			if (tool == "custom") {
+				require(!pipeline.testCommand.isNullOrBlank()) {
+					"Pipeline ${pipeline.name} uses testTool=custom but testCommand is missing."
+				}
+			}
+			if (tool == "action") {
+				require(!pipeline.testAction.isNullOrBlank()) {
+					"Pipeline ${pipeline.name} uses testTool=action but testAction is missing."
+				}
+			}
+		}
 	}
+
+	// Blank optional strings would be dropped by the config renderer and break the roundtrip check.
+	private fun normalizePipeline(pipeline: Config.Pipeline): Config.Pipeline = pipeline.copy(
+		testTool = pipeline.testTool.trim().lowercase().ifBlank { "auto" },
+		testCommand = pipeline.testCommand?.takeIf { it.isNotBlank() },
+		testAction = pipeline.testAction?.takeIf { it.isNotBlank() },
+	)
 
 	private fun commitPipelineChange(change: () -> Unit) {
 		val snapshot = pipelineList.toList()
@@ -460,10 +518,12 @@ class PipelineService(
 			logger.info { "No pipeline matched github push repository=${event.repository.name}" }
 			return emptyList()
 		}
-		return contexts.map { context ->
+		val executions = contexts.map { context ->
 			val queued = submit(context) ?: throw PipelineQueueFullException()
 			queued.result.join()
 		}
+		enqueueAutoTestJobs(contexts, event)
+		return executions
 	}
 
 	fun enqueueGithubPush(event: GithubPushEvent): List<PipelineSubmission> {
@@ -472,12 +532,53 @@ class PipelineService(
 			logger.info { "No pipeline matched github push repository=${event.repository.name}" }
 			return emptyList()
 		}
-		return contexts.map { context ->
+		val submissions = contexts.map { context ->
 			val queued = submit(context) ?: throw PipelineQueueFullException()
 			logger.info {
 				"Queued pipeline=${context.pipeline.name} submission=${queued.submission.id} trigger=${context.trigger}"
 			}
 			queued.submission
+		}
+		enqueueAutoTestJobs(contexts, event)
+		return submissions
+	}
+
+	// Test jobs run on a dedicated single-thread executor next to the deploy pipeline,
+	// so a failing test never blocks or affects the deploy job. Pipelines with only
+	// codeStats enabled reuse the same job flow (checkout, count, done).
+	private fun enqueueAutoTestJobs(contexts: List<PipelineContext>, event: GithubPushEvent) {
+		val candidates = contexts.filter { it.pipeline.enabled && (it.pipeline.autoTest || it.pipeline.codeStats) }
+		if (candidates.isEmpty()) return
+		val git = gitService
+		if (git == null) {
+			logger.warn { "autoTest or codeStats is enabled but git integration is not initialized; skipping push jobs." }
+			return
+		}
+		if (event.deleted) return
+		val sha = event.after?.takeIf { it.isNotBlank() } ?: return
+		for (context in candidates) {
+			val pipeline = context.pipeline
+			val trigger = if (pipeline.autoTest) AUTO_TEST_TRIGGER else CODE_STATS_TRIGGER
+			val job = jobRegistry.createJob(pipeline.name, trigger, context.inputs)
+			try {
+				testRunner.execute {
+					try {
+						executeTestJob(
+							pipeline = pipeline,
+							event = event,
+							jobId = job.id,
+							sha = sha,
+							inputs = context.inputs,
+						)
+					} catch (error: Exception) {
+						logger.error(error) { "Auto test job failed pipeline=${pipeline.name} job=${job.id}" }
+						jobRegistry.updateStatus(job.id, JobStatus.FAILED, "Auto test execution error: ${error.message}")
+					}
+				}
+			} catch (_: RejectedExecutionException) {
+				logger.warn { "Auto test queue is full; rejected pipeline=${pipeline.name}" }
+				jobRegistry.updateStatus(job.id, JobStatus.FAILED, "Auto test queue is full.")
+			}
 		}
 	}
 
@@ -537,12 +638,14 @@ class PipelineService(
 			)
 		}
 		if (async) {
+			enqueueManualAutoTest(pipeline, request.inputs)
 			return ManualTriggerResult(
 				status = ManualTriggerStatus.QUEUED,
 				message = "Pipeline $name accepted and queued with job ID ${job.id}.",
 				jobId = job.id,
 			)
 		}
+		enqueueManualAutoTest(pipeline, request.inputs)
 		val execution = queued.result.join()
 		return if (execution.succeeded) {
 			ManualTriggerResult(
@@ -696,6 +799,7 @@ class PipelineService(
 		for ((index, actionName) in context.pipeline.actions.withIndex()) {
 			val actionLabel = actionName.ifBlank { "step-$index" }
 			actionCount++
+			val actionStart = System.currentTimeMillis()
 			context.jobId?.let { jobId ->
 				jobRegistry.appendLog(jobId, "[Action] Starting action $actionLabel ($actionName)")
 			}
@@ -707,6 +811,7 @@ class PipelineService(
 				context.jobId?.let { jobId ->
 					jobRegistry.appendLog(jobId, "[Error] $err")
 				}
+				recordActionRun(context.jobId, context.pipeline.name, actionLabel, index, "FAILED", err, actionStart)
 				succeeded = false
 				failureReason = err
 				break
@@ -724,12 +829,14 @@ class PipelineService(
 					LoadedAction.EntryType.KTS -> executeKtsAction(actionContext, action)
 					LoadedAction.EntryType.SHELL -> executeShellAction(actionContext, action)
 				}
+				recordActionRun(context.jobId, context.pipeline.name, actionLabel, index, "SUCCESS", null, actionStart)
 			} catch (error: Exception) {
 				val err = "Action $actionLabel failed: ${error.message}"
 				logger.error(error) { "Action failed action=$actionLabel pipeline=${context.pipeline.name}" }
 				context.jobId?.let { jobId ->
 					jobRegistry.appendLog(jobId, "[Error] $err")
 				}
+				recordActionRun(context.jobId, context.pipeline.name, actionLabel, index, "FAILED", err, actionStart)
 				succeeded = false
 				failureReason = err
 				break
@@ -751,10 +858,330 @@ class PipelineService(
 
 	class PipelineQueueFullException : IllegalStateException("Pipeline queue is full.")
 
+	private fun enqueueManualAutoTest(pipeline: Config.Pipeline, inputs: Map<String, String>) {
+		if (!pipeline.autoTest && !pipeline.codeStats) return
+		if (gitService == null) {
+			logger.warn { "autoTest is enabled for pipeline=${pipeline.name} but git integration is not initialized; skipping test job." }
+			return
+		}
+		val sha = inputs["commit"]?.takeIf { it.isNotBlank() }
+		if (sha == null) {
+			logger.info { "Manual trigger for pipeline=${pipeline.name} has no 'commit' input; skipping auto test job." }
+			return
+		}
+		val job = jobRegistry.createJob(pipeline.name, AUTO_TEST_TRIGGER, inputs)
+		try {
+			testRunner.execute {
+				try {
+					executeTestJob(pipeline, event = null, jobId = job.id, sha = sha, inputs = inputs)
+				} catch (error: Exception) {
+					logger.error(error) { "Auto test job failed pipeline=${pipeline.name} job=${job.id}" }
+					jobRegistry.updateStatus(job.id, JobStatus.FAILED, "Auto test execution error: ${error.message}")
+				}
+			}
+		} catch (_: RejectedExecutionException) {
+			logger.warn { "Auto test queue is full; rejected pipeline=${pipeline.name}" }
+			jobRegistry.updateStatus(job.id, JobStatus.FAILED, "Auto test queue is full.")
+		}
+	}
+
+	private fun executeTestJob(
+		pipeline: Config.Pipeline,
+		event: GithubPushEvent?,
+		jobId: String,
+		sha: String,
+		inputs: Map<String, String>,
+	) {
+		val git = gitService ?: run {
+			jobRegistry.updateStatus(jobId, JobStatus.FAILED, "Git integration is not initialized.")
+			return
+		}
+		val repositoryName = event?.repository?.name ?: pipeline.repository ?: ""
+		val fullName = event?.repository?.full_name?.takeIf { it.isNotBlank() } ?: repositoryName
+		val ref = event?.ref ?: inputs["ref"]
+		jobRegistry.updateStatus(jobId, JobStatus.RUNNING, "Running auto test for pipeline ${pipeline.name}")
+		jobRegistry.appendLog(jobId, "[Test] Commit: $sha")
+		val startedAt = System.currentTimeMillis()
+		val repoDir = try {
+			val dir = git.ensureRepository(fullName, { line -> jobRegistry.appendLog(jobId, "[Git] $line") }, cloneUrlResolver(fullName))
+			git.checkout(dir, sha) { line -> jobRegistry.appendLog(jobId, "[Git] $line") }
+			dir
+		} catch (error: Exception) {
+			val durationMs = System.currentTimeMillis() - startedAt
+			recordTestRun(pipeline, jobId, repositoryName, ref, sha, TestRun.STATUS_ERROR, null, durationMs, "git", "git preparation failed: ${error.message}")
+			jobRegistry.updateStatus(jobId, JobStatus.FAILED, "Git preparation failed: ${error.message}")
+			return
+		}
+		val durationMs = System.currentTimeMillis() - startedAt
+		if (pipeline.codeStats) {
+			collectAndRecordCodeStats(pipeline, jobId, repositoryName, ref, sha, repoDir)
+		}
+		if (!pipeline.autoTest) {
+			// Stats-only job: everything the job was for has been recorded above.
+			jobRegistry.updateStatus(jobId, JobStatus.SUCCESS, "Code statistics recorded for commit $sha.")
+			return
+		}
+		when (val execution = resolveTestExecution(pipeline, repoDir)) {
+			is TestExecution.None -> {
+				val summary = "No test tool detected in the repository (testTool=${pipeline.testTool}); add tool markers or set testCommand."
+				recordTestRun(pipeline, jobId, repositoryName, ref, sha, TestRun.STATUS_ERROR, null, durationMs, "", summary)
+				jobRegistry.updateStatus(jobId, JobStatus.FAILED, summary)
+			}
+			is TestExecution.Command -> runTestCommand(pipeline, event, jobId, repositoryName, ref, sha, repoDir, execution.command, startedAt)
+			is TestExecution.Action -> runTestAction(pipeline, event, jobId, repositoryName, ref, sha, repoDir, inputs, execution.actionName, startedAt)
+		}
+	}
+
+	private fun runTestCommand(
+		pipeline: Config.Pipeline,
+		event: GithubPushEvent?,
+		jobId: String,
+		repositoryName: String,
+		ref: String?,
+		sha: String,
+		repoDir: Path,
+		command: String,
+		startedAt: Long,
+	) {
+		jobRegistry.appendLog(jobId, "[Test] Running: $command")
+		val result = systemCmdExecutor.executeByBash(
+			cmd = command,
+			environment = mapOf("ORIN_TEST_REPO_DIR" to repoDir.toString()),
+			workingDirectory = repoDir,
+			onOutput = { _, output ->
+				output.lineSequence()
+					.map { it.trimEnd() }
+					.filter { it.isNotBlank() }
+					.forEach { jobRegistry.appendLog(jobId, it) }
+			},
+		)
+		val durationMs = System.currentTimeMillis() - startedAt
+		result.fold(
+			onSuccess = { execution ->
+				val status = when {
+					execution.timedOut -> TestRun.STATUS_ERROR
+					execution.code == 0 -> TestRun.STATUS_PASSED
+					else -> TestRun.STATUS_FAILED
+				}
+				recordTestRun(pipeline, jobId, repositoryName, ref, sha, status, execution.code, durationMs, command, null)
+				val message = "Auto test $status (exit=${execution.code}, ${durationMs}ms)."
+				jobRegistry.updateStatus(jobId, if (status == TestRun.STATUS_PASSED) JobStatus.SUCCESS else JobStatus.FAILED, message)
+			},
+			onFailure = { error ->
+				recordTestRun(pipeline, jobId, repositoryName, ref, sha, TestRun.STATUS_ERROR, null, durationMs, command, "Failed to start test command: ${error.message}")
+				jobRegistry.updateStatus(jobId, JobStatus.FAILED, "Auto test command failed to start: ${error.message}")
+			},
+		)
+	}
+
+	private fun runTestAction(
+		pipeline: Config.Pipeline,
+		event: GithubPushEvent?,
+		jobId: String,
+		repositoryName: String,
+		ref: String?,
+		sha: String,
+		repoDir: Path,
+		inputs: Map<String, String>,
+		actionName: String,
+		startedAt: Long,
+	) {
+		jobRegistry.appendLog(jobId, "[Test] Running test action: $actionName")
+		val action = try {
+			actionLoader.load(actionName)
+		} catch (error: Exception) {
+			val durationMs = System.currentTimeMillis() - startedAt
+			val summary = "Failed to load test action $actionName: ${error.message}"
+			recordTestRun(pipeline, jobId, repositoryName, ref, sha, TestRun.STATUS_ERROR, null, durationMs, actionName, summary)
+			jobRegistry.updateStatus(jobId, JobStatus.FAILED, summary)
+			return
+		}
+		if (action.entryType != LoadedAction.EntryType.KTS) {
+			val durationMs = System.currentTimeMillis() - startedAt
+			val summary = "Test action $actionName must be a KTS action so it can submit results via orin.testing."
+			recordTestRun(pipeline, jobId, repositoryName, ref, sha, TestRun.STATUS_ERROR, null, durationMs, actionName, summary)
+			jobRegistry.updateStatus(jobId, JobStatus.FAILED, summary)
+			return
+		}
+		val context = PipelineContext(
+			pipeline = pipeline,
+			trigger = AUTO_TEST_TRIGGER,
+			githubPushEvent = event,
+			inputs = inputs + mapOf("repoDir" to repoDir.toString()),
+			jobId = jobId,
+		)
+		val actionContext = ActionExecutionContext(
+			pipelineContext = context,
+			actionName = action.name,
+			workspaceRoot = workspaceRoot,
+			actionDirectory = action.directory,
+			entryPath = action.entryPath,
+			extraEnvironment = mapOf("ORIN_TEST_REPO_DIR" to repoDir.toString()),
+		)
+		try {
+			ktsActionExecutor.execute(actionContext, action)
+		} catch (error: Exception) {
+			val durationMs = System.currentTimeMillis() - startedAt
+			recordTestRun(pipeline, jobId, repositoryName, ref, sha, TestRun.STATUS_ERROR, null, durationMs, actionName, "Test action failed: ${error.message}")
+			jobRegistry.updateStatus(jobId, JobStatus.FAILED, "Test action $actionName failed: ${error.message}")
+			return
+		}
+		val durationMs = System.currentTimeMillis() - startedAt
+		val submitted = testRunRepository?.existsForJob(jobId) == true
+		if (submitted) {
+			jobRegistry.updateStatus(jobId, JobStatus.SUCCESS, "Test action $actionName completed; result uploaded by the script.")
+		} else {
+			val summary = "Test action $actionName completed without submitting a result (use orin.testing.submit)."
+			recordTestRun(pipeline, jobId, repositoryName, ref, sha, TestRun.STATUS_ERROR, null, durationMs, actionName, summary)
+			jobRegistry.updateStatus(jobId, JobStatus.FAILED, summary)
+		}
+	}
+
+	private fun recordActionRun(
+		jobId: String?,
+		pipelineName: String,
+		actionName: String,
+		actionIndex: Int,
+		status: String,
+		error: String?,
+		startedAt: Long,
+	) {
+		if (jobId == null) return
+		val store = actionRunRepository ?: return
+		val completedAt = System.currentTimeMillis()
+		try {
+			store.insert(
+				ActionRunRecord(
+					id = 0L,
+					jobId = jobId,
+					pipelineName = pipelineName,
+					actionName = actionName,
+					actionIndex = actionIndex,
+					status = status,
+					error = error,
+					startedAt = startedAt,
+					completedAt = completedAt,
+					durationMs = completedAt - startedAt,
+				)
+			)
+		} catch (e: Exception) {
+			logger.warn(e) { "Failed to record action run pipeline=$pipelineName action=$actionName" }
+		}
+	}
+
+	private fun collectAndRecordCodeStats(
+		pipeline: Config.Pipeline,
+		jobId: String,
+		repository: String,
+		ref: String?,
+		sha: String,
+		repoDir: Path,
+	) {
+		val store = codeStatsRepository
+		if (store == null) {
+			jobRegistry.appendLog(jobId, "[Stats] Persistence is not enabled; code statistics skipped.")
+			return
+		}
+		try {
+			val stats = codeStatsCollector.collect(repoDir)
+			store.insert(
+				CodeStatsRecord(
+					id = 0L,
+					jobId = jobId,
+					pipelineName = pipeline.name,
+					repository = repository,
+					ref = ref,
+					commitSha = sha,
+					totalLines = stats.totalLines,
+					fileCount = stats.fileCount,
+					languageBreakdown = stats.breakdown,
+					createdAt = System.currentTimeMillis(),
+				)
+			)
+			jobRegistry.appendLog(jobId, "[Stats] Lines: ${stats.totalLines} across ${stats.fileCount} files")
+		} catch (error: Exception) {
+			logger.warn(error) { "Code statistics collection failed pipeline=${pipeline.name}" }
+			jobRegistry.appendLog(jobId, "[Error] Code statistics collection failed: ${error.message}")
+		}
+	}
+
+	private fun recordTestRun(
+		pipeline: Config.Pipeline,
+		jobId: String,
+		repository: String,
+		ref: String?,
+		sha: String,
+		status: String,
+		exitCode: Int?,
+		durationMs: Long,
+		command: String,
+		summary: String?,
+	) {
+		testRunRepository?.insert(
+			TestRun(
+				id = 0L,
+				jobId = jobId,
+				pipelineName = pipeline.name,
+				repository = repository,
+				ref = ref,
+				commitSha = sha,
+				status = status,
+				exitCode = exitCode,
+				durationMs = durationMs,
+				command = command,
+				summary = summary,
+				createdAt = System.currentTimeMillis(),
+			)
+		)
+	}
+
 	companion object {
 		const val GITHUB_PUSH_TRIGGER = "github.push"
 		const val MANUAL_TRIGGER = "manual"
 		const val CLUSTER_TRIGGER = "cluster"
+		const val AUTO_TEST_TRIGGER = "github.auto-test"
+		const val CODE_STATS_TRIGGER = "github.code-stats"
+		val TEST_TOOLS = setOf("auto", "gradle", "maven", "npm", "cargo", "custom", "action")
+
+		internal fun resolveTestExecution(pipeline: Config.Pipeline, repoDir: Path): TestExecution {
+			val tool = pipeline.testTool.trim().lowercase().ifBlank { "auto" }
+			val override = pipeline.testCommand?.takeIf { it.isNotBlank() }
+			return when (tool) {
+				"custom" -> TestExecution.Command(
+					override ?: throw IllegalArgumentException("testTool=custom requires testCommand.")
+				)
+				"action" -> TestExecution.Action(
+					pipeline.testAction?.takeIf { it.isNotBlank() }
+						?: throw IllegalArgumentException("testTool=action requires testAction.")
+				)
+				"gradle", "maven", "npm", "cargo" -> TestExecution.Command(override ?: presetCommand(tool, repoDir))
+				else -> {
+					val detected = detectTool(repoDir)
+						?: return TestExecution.None
+					TestExecution.Command(override ?: presetCommand(detected, repoDir))
+				}
+			}
+		}
+
+		internal fun detectTool(repoDir: Path): String? {
+			val has = { name: String -> Files.isRegularFile(repoDir.resolve(name)) }
+			return when {
+				has("gradlew") || has("settings.gradle") || has("settings.gradle.kts") ||
+					has("build.gradle") || has("build.gradle.kts") -> "gradle"
+				has("mvnw") || has("pom.xml") -> "maven"
+				has("package.json") -> "npm"
+				has("Cargo.toml") -> "cargo"
+				else -> null
+			}
+		}
+
+		private fun presetCommand(tool: String, repoDir: Path): String = when (tool) {
+			"gradle" -> if (Files.isRegularFile(repoDir.resolve("gradlew"))) "./gradlew test --console=plain" else "gradle test --console=plain"
+			"maven" -> if (Files.isRegularFile(repoDir.resolve("mvnw"))) "./mvnw -q test" else "mvn -q test"
+			"npm" -> "npm test --silent"
+			"cargo" -> "cargo test"
+			else -> throw IllegalArgumentException("Unknown test tool: $tool")
+		}
 	}
 
 	private fun executeKtsAction(context: ActionExecutionContext, action: LoadedAction) {

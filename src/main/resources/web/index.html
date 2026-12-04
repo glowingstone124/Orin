@@ -5,8 +5,29 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light dark" />
     <title>Orin Console - Quantum Original</title>
-    <script type="module" crossorigin src="/assets/index-CcRxvR7F.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-DqjJGyv2.css">
+    <script>
+      try {
+        var savedTheme = localStorage.getItem('theme');
+        var prefersDark = Boolean(
+          window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+        );
+        var colorScheme = document.querySelector('meta[name="color-scheme"]');
+        var theme = savedTheme === 'light' || savedTheme === 'dark'
+          ? savedTheme
+          : prefersDark ? 'dark' : 'light';
+        document.documentElement.dataset.ui = 'modern';
+        document.documentElement.dataset.theme = theme;
+        if (colorScheme) colorScheme.content = savedTheme ? theme : 'light dark';
+      } catch (error) {
+        document.documentElement.dataset.ui = 'modern';
+        document.documentElement.dataset.theme = 'light';
+      }
+    </script>
+    <script type="module" crossorigin src="/assets/index-DlATzB-g.js"></script>
+    <link rel="modulepreload" crossorigin href="/assets/vendor-react-DxHKtP8B.js">
+    <link rel="modulepreload" crossorigin href="/assets/vendor-D7UprCFY.js">
+    <link rel="stylesheet" crossorigin href="/assets/vendor-C-juCTvk.css">
+    <link rel="stylesheet" crossorigin href="/assets/index-JcBjxRGp.css">
   </head>
   <body>
     <div id="root"></div>

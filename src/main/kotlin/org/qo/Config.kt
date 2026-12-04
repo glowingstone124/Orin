@@ -22,6 +22,10 @@ class Config {
 		val auth: Auth = Auth(),
 		@SerialName("WebUI")
 		val webUi: WebUI = WebUI(),
+		@SerialName("Database")
+		val database: Database = Database(),
+		@SerialName("Git")
+		val git: Git = Git(),
 	)
 
 	@Serializable
@@ -72,6 +76,11 @@ class Config {
 		val triggers: List<String> = emptyList(),
 		val manualToken: String? = null,
 		val actions: List<String> = emptyList(),
+		val autoTest: Boolean = false,
+		val codeStats: Boolean = false,
+		val testTool: String = "auto",
+		val testCommand: String? = null,
+		val testAction: String? = null,
 	)
 
 	@Serializable
@@ -85,5 +94,16 @@ class Config {
 		val url: String,
 		val token: String? = null,
 		val instanceToken: String? = null,
+	)
+
+	@Serializable
+	data class Database(
+		val path: String = "orin.db",
+		val retentionDays: Int = 30,
+	)
+
+	@Serializable
+	data class Git(
+		val token: String? = null,
 	)
 }

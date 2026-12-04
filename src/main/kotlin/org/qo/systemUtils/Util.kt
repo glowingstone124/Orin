@@ -22,4 +22,14 @@ object Util {
 			false
 		}
 	}
+	fun hasGit(): Boolean {
+		return try {
+			val process = ProcessBuilder("git", "--version")
+				.redirectErrorStream(true)
+				.start()
+			process.waitFor() == 0
+		} catch (e: Exception) {
+			false
+		}
+	}
 }

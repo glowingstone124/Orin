@@ -24,6 +24,7 @@ dependencies {
 	implementation("org.jetbrains.kotlinx:kotlinx-serialization-core:1.9.0")
 	implementation("org.jetbrains.kotlin:kotlin-scripting-jvm:2.3.10")
 	implementation("org.jetbrains.kotlin:kotlin-scripting-jvm-host:2.3.10")
+	implementation("org.xerial:sqlite-jdbc:3.50.3.0")
 }
 
 kotlin {

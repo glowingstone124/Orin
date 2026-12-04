@@ -10,9 +10,10 @@ data class ActionExecutionContext(
 	val workspaceRoot: Path,
 	val actionDirectory: Path,
 	val entryPath: Path,
+	val extraEnvironment: Map<String, String> = emptyMap(),
 ) {
 	fun environmentVariables(): Map<String, String> {
-		return pipelineContext.environmentVariables() + mapOf(
+		return pipelineContext.environmentVariables() + extraEnvironment + mapOf(
 			"ORIN_ACTION" to actionName,
 			"ORIN_WORKSPACE_DIR" to workspaceRoot.toString(),
 			"ORIN_ACTION_DIR" to actionDirectory.toString(),
