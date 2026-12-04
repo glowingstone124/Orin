@@ -13,14 +13,18 @@ if (github.deleted) {
         orin.fail("GitHub push commit SHA is invalid.")
     }
 
-    val result = orin.executeSh(
-        "run-tests.sh",
+    val result = orin.executeByBash(
+        "bash run-tests.sh",
         mapOf(
             "github-fullname" to repository,
             "github-after" to commit,
             "github-ref" to github.ref.orEmpty(),
         ),
     )
-    result.requireSuccess()
+    if (!result.success) {
+        val detail = result.stderrTrimmed.ifBlank { result.stdoutTrimmed }
+        orin.warn("KasugaLibNext Docker tests failed: ${detail.takeLast(3000)}")
+        orin.fail("Docker test command failed (exit=${result.exitCode}, timedOut=${result.timedOut}).")
+    }
     orin.log("KasugaLibNext Docker tests passed for $commit.")
 }

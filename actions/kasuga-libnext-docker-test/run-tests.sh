@@ -30,12 +30,23 @@ git -C "$repo_dir" remote add origin "https://github.com/${repository}.git"
 if [[ -n "$host_proxy" ]]; then
     git -C "$repo_dir" config http.proxy "$host_proxy"
 fi
-git -C "$repo_dir" fetch --quiet --depth=1 origin "$commit"
+fetched=false
+for attempt in 1 2 3; do
+    if git -C "$repo_dir" fetch --quiet --depth=1 origin "$commit"; then
+        fetched=true
+        break
+    fi
+    sleep "$((attempt * 5))"
+done
+if [[ "$fetched" != "true" ]]; then
+    echo "Could not fetch push commit $commit after 3 attempts." >&2
+    exit 3
+fi
 git -C "$repo_dir" checkout --quiet --detach FETCH_HEAD
 
 if [[ "$(git -C "$repo_dir" rev-parse HEAD)" != "$commit" ]]; then
     echo "Fetched commit does not match the push event." >&2
-    exit 3
+    exit 4
 fi
 
 cd "$repo_dir"
