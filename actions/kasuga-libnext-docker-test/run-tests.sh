@@ -4,8 +4,14 @@ set -euo pipefail
 repository="${ORIN_CONTEXT_GITHUB_FULLNAME:-}"
 commit="${ORIN_CONTEXT_GITHUB_AFTER:-}"
 ref="${ORIN_CONTEXT_GITHUB_REF:-}"
-host_proxy="${ORIN_CONTEXT_HOST_PROXY:-}"
-docker_proxy="${ORIN_CONTEXT_DOCKER_PROXY:-}"
+singbox_proxy_host="10.10.0.3"
+singbox_proxy_port="7890"
+host_proxy="http://${singbox_proxy_host}:${singbox_proxy_port}"
+java_tool_options="${JAVA_TOOL_OPTIONS:-}"
+if [[ -n "$java_tool_options" ]]; then
+    java_tool_options+=" "
+fi
+java_tool_options+="-Dhttp.proxyHost=${singbox_proxy_host} -Dhttp.proxyPort=${singbox_proxy_port} -Dhttps.proxyHost=${singbox_proxy_host} -Dhttps.proxyPort=${singbox_proxy_port}"
 
 if [[ "$repository" != "glowingstone124/KasugaLibNext" ]]; then
     echo "Unexpected repository: $repository" >&2
@@ -51,11 +57,12 @@ fi
 
 cd "$repo_dir"
 echo "Running Docker unit suites: Gradle plugin, geometry, shader, shader-graal."
+echo "Using Sing-box proxy ${singbox_proxy_host}:${singbox_proxy_port} for Git and Gradle."
 KASUGA_CI_DOCKER_CPUS=8 \
 KASUGA_CI_DOCKER_MEMORY=16g \
-KASUGA_CI_DOCKER_PROXY="$docker_proxy" \
+KASUGA_CI_DOCKER_PROXY= \
 KASUGA_CI_DOCKER_SUDO=false \
-JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-}" \
+JAVA_TOOL_OPTIONS="$java_tool_options" \
 GRADLE_OPTS="-Dorg.gradle.jvmargs=-Xmx3g -XX:+UseParallelGC" \
 bash scripts/run-gradle-ci-docker.sh \
     :modules:geometry:test \
