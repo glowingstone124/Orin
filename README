@@ -188,6 +188,50 @@ To optionally embed the `webui/` SPA into `src/main/resources/web/`:
 ./gradlew build -PembedWebUi=true
 ```
 
+### Guarded Orin releases
+
+Use `scripts/orin-release.py` with Python 3.9 or later on each Orin host.
+Install it as `orin-release.py` in the Orin working directory and create
+`.orin-release/` with mode `0700`. Store the existing local management
+instance token in `.orin-release/instance.token` with mode `0600`.
+Configure `.orin-release/settings.json` with the actual loopback API port
+and the SQLite paths used by that instance:
+
+```json
+{
+  "port": 9913,
+  "jobsDb": "orin.db",
+  "jar": "Orin-all.jar",
+  "serviceLogsDb": "service-logs/logs.db"
+}
+```
+
+Omit `serviceLogsDb` when service logs are disabled. Paths may be absolute
+or relative to the Orin working directory. Configure the supervisor to start
+Orin from that directory with the release guard in front of the existing command:
+
+```sh
+/usr/bin/python3 orin-release.py run -- java -jar Orin-all.jar
+```
+
+For MCSManager PTY instances, use the existing `^c` stop command. Once the
+guard manages the JVM, a normal stop checks that jobs are idle and snapshots
+SQLite before forwarding the stop to Java. A clean exit takes a final snapshot.
+
+Run `python3 orin-release.py stage /path/to/new/Orin-all.jar` on each node
+before restarting it. Staging validates the JAR, checks for active jobs,
+takes an online SQLite backup, saves the previous JAR, and atomically installs
+the candidate. After restart, the launcher checks the original build rows and
+output on disk, then verifies the job list and recent build details over the
+local management API. Missing history fails the release check and leaves the
+snapshot available for recovery. Successful checks print `History verified`.
+
+Run `python3 orin-release.py backup` for a standalone snapshot and
+`python3 orin-release.py verify` to check the pending or last verified
+snapshot. Snapshots and the previous JAR are stored under
+`.orin-release/backups/`. Restore a SQLite snapshot only while Orin is
+stopped.
+
 Configure cluster secrets and remotes in `config.toml`:
 
 ```toml

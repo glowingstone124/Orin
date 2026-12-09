@@ -1,6 +1,7 @@
 .gradle
 .gradle-user-home/
 .orin/
+/.orin-release/
 /orin-service-logs.db*
 /log-collector-state/
 build/
