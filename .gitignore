@@ -1,6 +1,8 @@
 .gradle
 .gradle-user-home/
 .orin/
+/orin-service-logs.db*
+/log-collector-state/
 build/
 !gradle/wrapper/gradle-wrapper.jar
 !**/src/main/**/build/

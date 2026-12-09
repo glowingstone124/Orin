@@ -78,12 +78,101 @@ cacheTtlSeconds = 60
 allowedOrigins = ["https://orin.qoriginal.vip", "http://localhost:5173"]
 ```
 
-All HTTP routes except the GitHub webhook (`/webhook`, `/webhook/github`, authenticated by HMAC signature), CORS preflights,
-and the public discovery endpoint (`GET /api/auth/info`) require either `X-Orin-Instance-Token` or (on `/api/*` when
-`casEnabled = true`) a verified allowlisted CAS Bearer token. Missing/invalid credentials receive `401`; valid QO
-accounts not in the allowlist receive `403` (`USER_NOT_ALLOWED`).
+GitHub webhook routes use HMAC authentication, and `POST /ingest/service-logs`
+uses a dedicated log collector credential. CORS preflights and
+`GET /api/auth/info` are public. Protected management routes return `401` for
+missing or invalid credentials, and `403` (`USER_NOT_ALLOWED`) for QO accounts
+outside the allowlist.
 
 Because tokens are plaintext, serve Orin behind HTTPS (e.g. internal DNS-01 TLS on `10.10.0.x` reverse proxies).
+
+## Service logs
+
+One Orin instance stores service logs for the panel. Enable it in that instance's
+`config.toml` and register each writer with a dedicated token and approved services.
+
+```toml
+[ServiceLogs]
+enabled = true
+path = "orin-service-logs.db"
+retentionDays = 7
+maxEntries = 100000
+
+[[LogCollector]]
+node = "app-host"
+token = "replace-with-a-dedicated-random-token"
+services = ["qapi3", "survival", "orin"]
+
+[[LogCollector]]
+node = "qbot-app"
+token = "replace-with-a-different-random-token"
+services = ["qbot"]
+```
+
+The panel reads `/api/service-logs` using the existing management login.
+It can filter by node, service, level and keyword, follow incoming entries,
+and page backward. SQLite removes entries when either the age since receipt
+or the entry count reaches its limit. Keep the database and collector state in
+directories restricted to their service accounts.
+
+### Collect host logs
+
+Run a copy of the Orin JAR on each host with
+`java -jar Orin-all.jar --collect-logs /etc/orin/collector.toml`. Set the
+collector's `ORIN_LOG_TOKEN` environment variable to the matching writer token.
+The process needs read access to the configured files, journal units or Docker
+daemon. Use an HTTPS origin for a remote controller or loopback HTTP for the same host.
+
+```toml
+node = "app-host"
+url = "https://orin.example.org"
+stateDir = "/var/lib/orin-log-collector"
+
+[[Source]]
+service = "qapi3"
+type = "docker"
+target = "api"
+
+[[Source]]
+service = "survival"
+type = "file"
+target = "/opt/minecraft/survival/logs/latest.log"
+
+[[Source]]
+service = "orin"
+type = "journald"
+target = "orin.service"
+```
+
+The collector records a checkpoint and retries a pending batch from disk until
+Orin acknowledges it. Initial collection reads up to 200 recent Docker or journal
+records, or starts within the last 64 KiB of a file. Plain file entries use the
+collection time. File collection follows complete lines and drains an open file
+after rename rotation. Host logs rotated out while the collector is offline can
+only be recovered if the source still exposes them. Pick one source per log
+stream and a distinct service name for each source on a node.
+
+### Upload application events
+
+Send `POST /ingest/service-logs` with `Authorization: Bearer <collector-token>`,
+`X-Orin-Log-Node: <registered-node>` and a JSON array. Each item requires a
+lowercase UUID, a registered service, a Unix timestamp in milliseconds, a
+level (`TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR`, `FATAL`, or `UNKNOWN`),
+and a message of up to 4096 UTF-8 bytes. Send at most 32 events and 1 MiB per
+request. A `204` acknowledges the whole batch. Keep the same IDs on retries
+so Orin can deduplicate events in the retention window.
+
+```json
+[
+  {
+    "id": "d08f937f-ee09-4832-a874-a52757b7292e",
+    "service": "qbot",
+    "timestamp": 1796822400000,
+    "level": "ERROR",
+    "message": "event=toolcall_failure code=invalid_tool_call"
+  }
+]
+```
 
 ## Build & Packaging
 

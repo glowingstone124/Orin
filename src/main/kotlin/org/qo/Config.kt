@@ -26,6 +26,10 @@ class Config {
 		val database: Database = Database(),
 		@SerialName("Git")
 		val git: Git = Git(),
+		@SerialName("ServiceLogs")
+		val serviceLogs: ServiceLogs = ServiceLogs(),
+		@SerialName("LogCollector")
+		val logCollectors: List<LogCollector> = emptyList(),
 	)
 
 	@Serializable
@@ -105,5 +109,20 @@ class Config {
 	@Serializable
 	data class Git(
 		val token: String? = null,
+	)
+
+	@Serializable
+	data class ServiceLogs(
+		val enabled: Boolean = false,
+		val path: String = "orin-service-logs.db",
+		val retentionDays: Int = 7,
+		val maxEntries: Int = 100_000,
+	)
+
+	@Serializable
+	data class LogCollector(
+		val node: String,
+		val token: String,
+		val services: List<String>,
 	)
 }

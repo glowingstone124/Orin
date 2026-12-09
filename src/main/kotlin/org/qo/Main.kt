@@ -5,6 +5,7 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.serialization.decodeFromString
 import org.qo.action.DefaultGithubPreprocessor
 import org.qo.git.GitService
+import org.qo.logs.runLogCollector
 import org.qo.persistence.ActionRunRepository
 import org.qo.persistence.CodeStatsRepository
 import org.qo.persistence.Database
@@ -20,6 +21,11 @@ import java.time.Duration
 private val logger = KotlinLogging.logger("Main")
 
 fun main(args: Array<String>) {
+	if (args.firstOrNull() == "--collect-logs") {
+		require(args.size == 2) { "Usage: orin --collect-logs /path/to/collector.toml" }
+		runLogCollector(Paths.get(args[1]))
+		return
+	}
 	logger.info { "Project Orin starting..." }
 	if (!Util.isPosixLikeOs()) {
 		logger.warn { "OS is not supported. Some features may not work properly." }
@@ -117,6 +123,8 @@ fun main(args: Array<String>) {
 			testRunRepository = testRunRepository,
 			codeStatsRepository = codeStatsRepository,
 			actionRunRepository = actionRunRepository,
+			serviceLogsConfig = cfg.serviceLogs,
+			logCollectors = cfg.logCollectors,
 		).runWebhookEndpoint(cfg.webhook)
 	}
 }

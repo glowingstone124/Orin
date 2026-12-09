@@ -31,6 +31,8 @@ import io.ktor.util.AttributeKey
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import org.qo.cluster.JobStatus
+import org.qo.logs.SERVICE_LOG_INGEST_PATH
+import org.qo.logs.installServiceLogs
 import org.qo.persistence.ActionRunRecord
 import org.qo.persistence.ActionRunRepository
 import org.qo.persistence.CodeStatsRecord
@@ -97,6 +99,8 @@ class WebHook(
 		private val testRunRepository: TestRunRepository? = null,
 		private val codeStatsRepository: CodeStatsRepository? = null,
 		private val actionRunRepository: ActionRunRepository? = null,
+		private val serviceLogsConfig: Config.ServiceLogs = Config.ServiceLogs(),
+		private val logCollectors: List<Config.LogCollector> = emptyList(),
 	) {
 	private val gson = Gson()
 	private val logger = KotlinLogging.logger("WebHook")
@@ -197,7 +201,9 @@ class WebHook(
 				)
 				finish()
 			}
+			val application = this
 			routing {
+				installServiceLogs(application, serviceLogsConfig, logCollectors, expectedInstanceToken)
 				val hasWebUi = Thread.currentThread().contextClassLoader.getResource("web/index.html") != null
 				if (hasWebUi) {
 					singlePageApplication {
@@ -1024,6 +1030,7 @@ class WebHook(
 
 		// GitHub deliveries authenticate with their own HMAC signature; static assets, auth discovery, and CORS preflights are public.
 		internal fun requiresInstanceToken(method: HttpMethod, path: String): Boolean {
+			if (method == HttpMethod.Post && path == SERVICE_LOG_INGEST_PATH) return false
 			val segments = path.split('/').filter { it.isNotEmpty() }
 			val root = segments.firstOrNull()?.lowercase()
 			return when {
