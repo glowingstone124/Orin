@@ -194,8 +194,9 @@ Use `scripts/orin-release.py` with Python 3.9 or later on each Orin host.
 Install it as `orin-release.py` in the Orin working directory and create
 `.orin-release/` with mode `0700`. Store the existing local management
 instance token in `.orin-release/instance.token` with mode `0600`.
-Configure `.orin-release/settings.json` with the actual loopback API port
-and the SQLite paths used by that instance:
+Update that file when rotating the instance token. Set the loopback API port
+and SQLite paths in `.orin-release/settings.json`. The example includes
+the service log database.
 
 ```json
 {
@@ -207,8 +208,8 @@ and the SQLite paths used by that instance:
 ```
 
 Omit `serviceLogsDb` when service logs are disabled. Paths may be absolute
-or relative to the Orin working directory. Configure the supervisor to start
-Orin from that directory with the release guard in front of the existing command:
+or relative to the Orin working directory. Start Orin from that directory
+and prefix the existing command with the release guard.
 
 ```sh
 /usr/bin/python3 orin-release.py run -- java -jar Orin-all.jar
