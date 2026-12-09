@@ -108,6 +108,18 @@ class PipelineService(
 		completedCount = runner.completedTaskCount,
 	)
 
+	internal fun drainForShutdown() {
+		runner.shutdown()
+		testRunner.shutdown()
+		val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+		for (executor in listOf(runner, testRunner)) {
+			val remaining = (deadline - System.nanoTime()).coerceAtLeast(0)
+			if (!executor.awaitTermination(remaining, TimeUnit.NANOSECONDS)) {
+				logger.warn { "Some CI jobs are still active at shutdown. Backing up committed history." }
+			}
+		}
+	}
+
 	fun getPipelines(): List<Config.Pipeline> = pipelineList.toList()
 	fun getPipeline(name: String): Config.Pipeline? = pipelineList.firstOrNull { it.name == name }
 	fun getRemotes(): List<Config.Remote> = remotes

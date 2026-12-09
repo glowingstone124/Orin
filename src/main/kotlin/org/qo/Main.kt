@@ -10,6 +10,7 @@ import org.qo.persistence.ActionRunRepository
 import org.qo.persistence.CodeStatsRepository
 import org.qo.persistence.Database
 import org.qo.persistence.JobRepository
+import org.qo.persistence.ReleaseGuard
 import org.qo.persistence.TestRunRepository
 import org.qo.pipeline.PipelineService
 import org.qo.systemUtils.SystemCmdExecutor
@@ -34,6 +35,13 @@ fun main(args: Array<String>) {
 		logger.warn { "Bash not found. Some features may not work properly." }
 	}
 	val cfg = Toml.decodeFromString<Config.Cfg>(Files.readString(Paths.get("config.toml")))
+	val workspaceRoot = Paths.get("").toAbsolutePath().normalize()
+	val releaseGuard = if (cfg.release.enabled) ReleaseGuard(workspaceRoot, cfg) else null
+	if (args.firstOrNull() == "--stage-release") {
+		require(args.size == 2) { "Usage: orin --stage-release /path/to/Orin-all.jar" }
+		requireNotNull(releaseGuard) { "[Release] enabled must be true." }.stage(Paths.get(args[1]))
+		return
+	}
 	cfg.pipelines
 		.filter { it.enabled && it.triggers.contains(PipelineService.MANUAL_TRIGGER) }
 		.forEach { pipeline ->
@@ -62,9 +70,11 @@ fun main(args: Array<String>) {
 	if (cfg.pipelines.any { it.enabled && it.autoTest } && !Util.hasGit()) {
 		logger.warn { "Git not found. Auto test jobs require the git CLI and will fail until it is installed." }
 	}
-	val workspaceRoot = Paths.get("").toAbsolutePath().normalize()
+	val releaseSnapshot = releaseGuard?.beforeOpen()
 	val persistenceReady = Database.init(cfg.database.path)
+	require(releaseGuard == null || persistenceReady) { "Release protection requires the jobs database." }
 	val jobRepository = if (persistenceReady) JobRepository(cfg.database.retentionDays) else null
+	if (releaseGuard != null) releaseGuard.verifyStartup(releaseSnapshot, requireNotNull(jobRepository))
 	val testRunRepository = if (persistenceReady) TestRunRepository() else null
 	val codeStatsRepository = if (persistenceReady) CodeStatsRepository() else null
 	val actionRunRepository = if (persistenceReady) ActionRunRepository() else null
@@ -125,6 +135,12 @@ fun main(args: Array<String>) {
 			actionRunRepository = actionRunRepository,
 			serviceLogsConfig = cfg.serviceLogs,
 			logCollectors = cfg.logCollectors,
+			onStopped = releaseGuard?.let { guard ->
+				{
+					pipelineService.drainForShutdown()
+					guard.backupAfterShutdown()
+				}
+			},
 		).runWebhookEndpoint(cfg.webhook)
 	}
 }

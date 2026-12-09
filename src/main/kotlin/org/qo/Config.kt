@@ -30,6 +30,8 @@ class Config {
 		val serviceLogs: ServiceLogs = ServiceLogs(),
 		@SerialName("LogCollector")
 		val logCollectors: List<LogCollector> = emptyList(),
+		@SerialName("Release")
+		val release: Release = Release(),
 	)
 
 	@Serializable
@@ -125,4 +127,7 @@ class Config {
 		val token: String,
 		val services: List<String>,
 	)
+
+	@Serializable
+	data class Release(val enabled: Boolean = false)
 }

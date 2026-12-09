@@ -8,6 +8,7 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.ApplicationCallPipeline
+import io.ktor.server.application.ApplicationStopped
 import io.ktor.server.application.call
 import io.ktor.server.application.install
 import io.ktor.server.engine.embeddedServer
@@ -101,6 +102,7 @@ class WebHook(
 		private val actionRunRepository: ActionRunRepository? = null,
 		private val serviceLogsConfig: Config.ServiceLogs = Config.ServiceLogs(),
 		private val logCollectors: List<Config.LogCollector> = emptyList(),
+		private val onStopped: (() -> Unit)? = null,
 	) {
 	private val gson = Gson()
 	private val logger = KotlinLogging.logger("WebHook")
@@ -204,6 +206,9 @@ class WebHook(
 			val application = this
 			routing {
 				installServiceLogs(application, serviceLogsConfig, logCollectors, expectedInstanceToken)
+				if (onStopped != null) {
+					application.monitor.subscribe(ApplicationStopped) { onStopped.invoke() }
+				}
 				val hasWebUi = Thread.currentThread().contextClassLoader.getResource("web/index.html") != null
 				if (hasWebUi) {
 					singlePageApplication {

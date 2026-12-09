@@ -190,48 +190,29 @@ To optionally embed the `webui/` SPA into `src/main/resources/web/`:
 
 ### Guarded Orin releases
 
-Use `scripts/orin-release.py` with Python 3.9 or later on each Orin host.
-Install it as `orin-release.py` in the Orin working directory and create
-`.orin-release/` with mode `0700`. Store the existing local management
-instance token in `.orin-release/instance.token` with mode `0600`.
-Update that file when rotating the instance token. Set the loopback API port
-and SQLite paths in `.orin-release/settings.json`. The example includes
-the service log database.
+Enable the built-in release guard in `config.toml`.
 
-```json
-{
-  "port": 9913,
-  "jobsDb": "orin.db",
-  "jar": "Orin-all.jar",
-  "serviceLogsDb": "service-logs/logs.db"
-}
+```toml
+[Release]
+enabled = true
 ```
 
-Omit `serviceLogsDb` when service logs are disabled. Paths may be absolute
-or relative to the Orin working directory. Start Orin from that directory
-and prefix the existing command with the release guard.
+Start Orin with `java -jar Orin-all.jar` from its working directory.
+The guard uses the configured database and service log paths, the webhook
+bind address, and the existing instance token for staging checks.
 
-```sh
-/usr/bin/python3 orin-release.py run -- java -jar Orin-all.jar
-```
+Run `java -jar Orin-all.jar --stage-release /path/to/new/Orin-all.jar`
+before restarting the instance through its supervisor. Staging validates
+the JAR, checks that jobs are idle, takes an online SQLite backup, saves the
+previous JAR, and atomically installs the candidate. On graceful shutdown,
+Orin allows its CI runners a short drain period and takes a final snapshot.
+At JVM startup it verifies the archived build rows, output and recent job
+details before opening the management API. A missing history check stops
+startup and leaves the snapshot available for recovery.
 
-For MCSManager PTY instances, use the existing `^c` stop command. Once the
-guard manages the JVM, a normal stop checks that jobs are idle and snapshots
-SQLite before forwarding the stop to Java. A clean exit takes a final snapshot.
-
-Run `python3 orin-release.py stage /path/to/new/Orin-all.jar` on each node
-before restarting it. Staging validates the JAR, checks for active jobs,
-takes an online SQLite backup, saves the previous JAR, and atomically installs
-the candidate. After restart, the launcher checks the original build rows and
-output on disk, then verifies the job list and recent build details over the
-local management API. Missing history fails the release check and leaves the
-snapshot available for recovery. Successful checks print `History verified`.
-
-Run `python3 orin-release.py backup` for a standalone snapshot and
-`python3 orin-release.py verify` to check the pending or last verified
-snapshot. Snapshots and the previous JAR are stored under
-`.orin-release/backups/`. Restore a SQLite snapshot only while Orin is
-stopped.
+Snapshots and the previous JAR are stored under `.orin-release/backups/`.
+The guard can read backups from the earlier release launcher. Restore a
+SQLite snapshot only while Orin is stopped.
 
 Configure cluster secrets and remotes in `config.toml`:
 
