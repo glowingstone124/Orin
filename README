@@ -191,12 +191,13 @@ On the controller enable Shell and set a separate list of operator CAS UIDs:
 enabled = true
 allowedUids = [100000001]
 pythonExecutable = "python3"
-executable = "/bin/sh"
+executable = "/bin/bash"
 ```
 
 An operator must also pass the existing `[Auth]` CAS allowlist. An instance
 token alone cannot open or operate a terminal from the browser. POSIX nodes
-that host a terminal need Python 3 and an executable absolute Shell path.
+that host a terminal need Python 3 and Bash, or an executable absolute path
+to the shell configured in `[Shell].executable`.
 
 For each worker, configure an independent random terminal peer secret of at
 least 32 characters in the worker's `[Shell].remoteToken`, enable Shell there,
@@ -205,9 +206,12 @@ and set the controller's corresponding `[[Remote]].shellToken` and
 configured workers over HTTPS (plain HTTP is limited to loopback tests).
 Worker credentials never reach the browser. Use a different secret per worker.
 
-The cluster console opens a terminal for one selected node at a time. It
+The Shell page opens a terminal for one selected node at a time. It
 supports real terminal input, Ctrl+C, and resizing. Session ownership is
-validated on every request; the server limits each instance to four sessions,
+validated on every request. Terminal output uses an authenticated SSE stream
+on both HTTPS hops, with a 15-second idle heartbeat and renewal from the last
+byte after a minute. Input and resize use separate POST requests. The server
+limits each instance to four sessions,
 keeps at most 256 KiB of output per terminal, and cleans up after five minutes
 without keyboard input, at thirty minutes total, or on explicit disconnect.
 Output polling alone does not keep a session alive. Terminal input and output

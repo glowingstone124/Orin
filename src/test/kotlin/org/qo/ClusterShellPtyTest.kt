@@ -74,38 +74,56 @@ class ClusterShellPtyTest {
 				try {
 					assertEquals(404, send(controller, "$session/output", "GET", "fixture-other").statusCode())
 					assertEquals(404, send(controller, session, "DELETE", "fixture-other").statusCode())
+					assertEquals(404, send(controller, "$session/events", "GET", "fixture-other").statusCode())
+					val stream = client.send(HttpRequest.newBuilder(URI.create(controller.url + "$session/events"))
+						.timeout(Duration.ofSeconds(5)).header("Authorization", "Bearer fixture-owner")
+						.header("Accept", "text/event-stream").GET().build(), HttpResponse.BodyHandlers.ofInputStream())
+					assertEquals(200, stream.statusCode())
+					assertTrue(stream.headers().firstValue("content-type").orElse("").startsWith("text/event-stream"))
 					val captured = ByteArrayOutputStream()
 					var offset = 0L
-					fun waitFor(pattern: Regex, seconds: Long = 5) {
-						val deadline = System.nanoTime() + Duration.ofSeconds(seconds).toNanos()
-						do {
-							val read = send(controller, "$session/output?offset=$offset", "GET", "fixture-owner")
-							assertEquals(200, read.statusCode(), read.body())
-							val result = JsonParser.parseString(read.body()).asJsonObject
-							offset = result["offset"].asLong
-							captured.write(Base64.getDecoder().decode(result["data"].asString))
-							if (pattern.containsMatchIn(captured.toString(Charsets.UTF_8))) return
-							Thread.sleep(30)
-						} while (System.nanoTime() < deadline)
-						error("Expected terminal output not present: $pattern")
-					}
 					fun input(text: String) {
 						val encoded = Base64.getEncoder().encodeToString(text.toByteArray())
 						assertEquals(204, send(controller, "$session/input", "POST", "fixture-owner",
 							data = """{"data":"$encoded"}""").statusCode())
 					}
-					input("stty size\r")
-					waitFor(Regex("(?m)^20 80\r?$"))
-					assertEquals(204, send(controller, "$session/resize", "POST", "fixture-owner",
-						data = """{"rows":33,"cols":101}""").statusCode())
-					input("stty size\r")
-					waitFor(Regex("(?m)^33 101\r?$"))
-					input("sleep 30\r")
-					waitFor(Regex("sleep 30"))
-					Thread.sleep(180)
-					input("\u0003")
-					input("echo fixture-signal-returned\r")
-					waitFor(Regex("(?m)^fixture-signal-returned\r?$"))
+					stream.body().bufferedReader().use { output ->
+						val checks = java.util.concurrent.FutureTask {
+							fun waitFor(pattern: Regex, exitCode: Int? = null) {
+								while (true) {
+									val line = output.readLine() ?: error("Stream ended before $pattern")
+									if (!line.startsWith("data: ")) continue
+									val event = JsonParser.parseString(line.removePrefix("data: ")).asJsonObject
+									val bytes = Base64.getDecoder().decode(event["data"].asString)
+									offset += bytes.size
+									assertEquals(offset, event["offset"].asLong)
+									captured.write(bytes)
+									if (exitCode != null && !event["closed"].asBoolean) continue
+									if (!pattern.containsMatchIn(captured.toString(Charsets.UTF_8))) continue
+									if (exitCode != null) assertEquals(exitCode, event["exitCode"].asInt)
+									return
+								}
+							}
+							input("stty size\r")
+							waitFor(Regex("(?m)^20 80\r?$"))
+							input("echo bash-\$BASH_VERSION\r")
+							waitFor(Regex("(?m)^bash-[0-9]+\\.[0-9]+"))
+							assertEquals(204, send(controller, "$session/resize", "POST", "fixture-owner",
+								data = """{"rows":33,"cols":101}""").statusCode())
+							input("stty size\r")
+							waitFor(Regex("(?m)^33 101\r?$"))
+							input("sleep 30\r")
+							waitFor(Regex("sleep 30"))
+							Thread.sleep(180)
+							input("\u0003")
+							input("echo fixture-signal-returned\r")
+							waitFor(Regex("(?m)^fixture-signal-returned\r?$"))
+							input("exit 7\r")
+							waitFor(Regex("exit 7"), exitCode = 7)
+						}
+						Thread.startVirtualThread(checks)
+						checks.get(12, java.util.concurrent.TimeUnit.SECONDS)
+					}
 				} finally {
 					assertEquals(204, send(controller, session, "DELETE", "fixture-owner").statusCode())
 				}

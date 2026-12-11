@@ -12,14 +12,24 @@ import io.ktor.server.request.header
 import io.ktor.server.request.receiveChannel
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
+import io.ktor.server.response.respondBytesWriter
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.delete
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
+import io.ktor.utils.io.ByteWriteChannel
 import io.ktor.utils.io.readAvailable
+import io.ktor.utils.io.writeFully
+import io.ktor.utils.io.writeStringUtf8
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.future.await
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.qo.Config
@@ -27,9 +37,11 @@ import org.qo.INSTANCE_TOKEN_HEADER
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
+import java.net.http.HttpResponse
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.time.Duration
@@ -37,6 +49,7 @@ import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 
@@ -46,6 +59,10 @@ private const val MAX_BODY = 24_576
 private const val MAX_SESSIONS = 4
 private const val READ_BYTES = 16_384
 private const val KEEP_BYTES = 262_144
+private const val HEARTBEAT_MS = 15_000L
+private const val PEER_READ_TIMEOUT_MS = 23_000L
+private const val STREAM_DURATION_MS = 60_000L
+private val EVENT_STREAM = ContentType.Text.EventStream
 private val SHELL_ID = Regex("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 private val TERMINAL_GSON = GsonBuilder().serializeNulls().create()
 
@@ -75,6 +92,7 @@ internal class NodeShells(private val config: Config.Shell, remotes: List<Config
 	}.also { it.scheduleWithFixedDelay(::reap, 10, 10, TimeUnit.SECONDS) } else null
 
 	private data class Session(val owner: String, val terminal: Terminal, val created: Long = System.nanoTime()) {
+		val readers = Semaphore(2) // Allow brief overlap during stream renewal.
 		@Volatile
 		var lastInput: Long = created
 		fun expired(now: Long): Boolean =
@@ -148,8 +166,8 @@ internal class NodeShells(private val config: Config.Shell, remotes: List<Config
 	}
 
 	private inner class WorkerTransport(val url: String, val instanceToken: String, val shellToken: String) {
-		fun call(method: String, suffix: String, payload: String? = null): ShellReply {
-			val request = try {
+		private fun request(suffix: String): HttpRequest.Builder =
+			try {
 				val uri = URI.create("$url/remote/shell/sessions$suffix")
 				// Terminal credentials must not traverse cleartext networks.
 				if (uri.scheme != "https" && !(uri.scheme == "http" && uri.host in setOf("localhost", "127.0.0.1", "[::1]")))
@@ -157,12 +175,14 @@ internal class NodeShells(private val config: Config.Shell, remotes: List<Config
 				HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(4))
 					.header(INSTANCE_TOKEN_HEADER, instanceToken)
 					.header(SHELL_PEER_HEADER, shellToken)
-					.header("Content-Type", "application/json")
-					.method(method, if (payload == null) HttpRequest.BodyPublishers.noBody() else HttpRequest.BodyPublishers.ofString(payload))
-					.build()
 			} catch (_: IllegalArgumentException) {
 				fail(HttpStatusCode.BadGateway, "Invalid worker terminal URL")
 			}
+
+		fun call(method: String, suffix: String, payload: String? = null): ShellReply {
+			val request = request(suffix).header(HttpHeaders.ContentType, "application/json")
+				.method(method, if (payload == null) HttpRequest.BodyPublishers.noBody() else HttpRequest.BodyPublishers.ofString(payload))
+				.build()
 			val pending = client.sendAsync(request) { BoundedNodeBody(24_576) }
 			val reply = try { pending.get(4, TimeUnit.SECONDS) }
 			catch (_: Exception) { fail(HttpStatusCode.BadGateway, "Worker terminal is unavailable") }
@@ -175,6 +195,27 @@ internal class NodeShells(private val config: Config.Shell, remotes: List<Config
 				HttpStatusCode.Conflict -> fail(HttpStatusCode.Conflict, "Worker terminal is closed or busy")
 				HttpStatusCode.TooManyRequests -> fail(status, "Worker terminal capacity reached")
 				else -> fail(HttpStatusCode.BadGateway, "Worker terminal request failed")
+			}
+		}
+
+		suspend fun events(suffix: String): InputStream {
+			val request = request(suffix).header(HttpHeaders.Accept, EVENT_STREAM.toString())
+				.header(HttpHeaders.AcceptEncoding, "identity").GET().build()
+			val reply = try {
+				client.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream()).await()
+			} catch (e: CancellationException) {
+				throw e
+			} catch (_: Exception) {
+				fail(HttpStatusCode.BadGateway, "Worker terminal stream is unavailable")
+			}
+			val mime = reply.headers().firstValue(HttpHeaders.ContentType).orElse("").substringBefore(';').trim()
+			if (reply.statusCode() == 200 && mime.equals(EVENT_STREAM.toString(), ignoreCase = true)) return reply.body()
+			reply.body().close()
+			when (reply.statusCode()) {
+				401, 403 -> fail(HttpStatusCode.Forbidden, "Worker rejected Shell authorization")
+				404 -> notFound()
+				409, 429 -> fail(HttpStatusCode.Conflict, "Worker terminal stream is busy")
+				else -> fail(HttpStatusCode.BadGateway, "Worker did not provide a terminal event stream")
 			}
 		}
 	}
@@ -203,6 +244,9 @@ internal class NodeShells(private val config: Config.Shell, remotes: List<Config
 							val offset = raw.toLongOrNull()?.takeIf { it >= 0 } ?: badInput()
 							entry.terminal.read(offset)
 						}
+					}
+					get("/events") {
+						call.events { find(call.owner(), call.parameters["id"] ?: notFound()) }
 					}
 					post("/input") {
 						call.reply {
@@ -233,6 +277,45 @@ internal class NodeShells(private val config: Config.Shell, remotes: List<Config
 		}
 		register("/api/cluster/shell/sessions", false)
 		register("/remote/shell/sessions", true)
+	}
+
+	private suspend fun ApplicationCall.events(session: () -> Session) {
+		try {
+			val entry = session()
+			val offset = (request.queryParameters["offset"] ?: "0").toLongOrNull()?.takeIf { it >= 0 } ?: badInput()
+			if (!entry.readers.tryAcquire()) fail(HttpStatusCode.Conflict, "Terminal stream is busy")
+			try {
+				when (val terminal = entry.terminal) {
+					is LocalTerminal -> {
+						terminal.validateOffset(offset)
+						respondEvents { terminal.events(this, offset) { entry.expired(System.nanoTime()) } }
+					}
+					is RemoteTerminal -> terminal.events(offset).use { upstream ->
+						respondEvents {
+							val buffer = ByteArray(READ_BYTES)
+							while (true) {
+								val count = withTimeoutOrNull(PEER_READ_TIMEOUT_MS) {
+									runInterruptible(Dispatchers.IO) { upstream.read(buffer) }
+								} ?: break
+								if (count == -1) break
+								writeFully(buffer, 0, count)
+								flush()
+							}
+						}
+					}
+				}
+			} finally {
+				entry.readers.release()
+			}
+		} catch (e: ShellFailure) {
+			reply { throw e }
+		}
+	}
+
+	private suspend fun ApplicationCall.respondEvents(write: suspend ByteWriteChannel.() -> Unit) {
+		response.header(HttpHeaders.CacheControl, "no-store, no-transform")
+		response.header("X-Accel-Buffering", "no")
+		respondBytesWriter(EVENT_STREAM, producer = write)
 	}
 
 	private suspend fun ApplicationCall.reply(block: suspend () -> ShellReply) {
@@ -267,7 +350,7 @@ internal class NodeShells(private val config: Config.Shell, remotes: List<Config
 		return TerminalSize(dimension("rows"), dimension("cols"))
 	}
 
-	private interface Terminal : AutoCloseable {
+	private sealed interface Terminal : AutoCloseable {
 		fun read(offset: Long): ShellReply
 		fun input(data: ByteArray): ShellReply
 		fun resize(size: TerminalSize): ShellReply
@@ -275,6 +358,7 @@ internal class NodeShells(private val config: Config.Shell, remotes: List<Config
 
 	private inner class RemoteTerminal(val worker: WorkerTransport, val id: String) : Terminal {
 		override fun read(offset: Long) = worker.call("GET", "/$id/output?offset=$offset")
+		suspend fun events(offset: Long) = worker.events("/$id/events?offset=$offset")
 		override fun input(data: ByteArray) = worker.call("POST", "/$id/input",
 			gson.toJson(mapOf("data" to Base64.getEncoder().encodeToString(data))))
 		override fun resize(size: TerminalSize) = worker.call("POST", "/$id/resize", gson.toJson(size))
@@ -296,6 +380,7 @@ internal class NodeShells(private val config: Config.Shell, remotes: List<Config
 		private val writer = DataOutputStream(process.outputStream)
 		private val writerLock = ReentrantLock()
 		private val ring = ByteArray(KEEP_BYTES)
+		private val changes = MutableStateFlow(0L)
 		private var written = 0L
 		@Volatile private var finished = false
 
@@ -311,22 +396,65 @@ internal class NodeShells(private val config: Config.Shell, remotes: List<Config
 								for (i in 0 until n) ring[((written + i) % ring.size).toInt()] = chunk[i]
 								written += n
 							}
+								changes.update { it + 1 }
 						}
 					}
 				} catch (_: IOException) {
 					// Closing the session releases the pipe.
-				} finally { finished = true }
+				} finally {
+					// The exit code may not be available until the helper actually exits.
+					process.waitFor()
+					finished = true
+					changes.update { it + 1 }
+				}
 			}
 		}
 
-		override fun read(offset: Long): ShellReply = synchronized(ring) {
+		fun validateOffset(offset: Long) = synchronized(ring) {
+			if (offset > written) badInput()
+		}
+
+		private fun snapshot(offset: Long): TerminalOutput = synchronized(ring) {
 			if (offset > written) badInput()
 			val from = maxOf(offset, written - ring.size)
 			val size = minOf(written - from, READ_BYTES.toLong()).toInt()
 			val data = ByteArray(size) { i -> ring[((from + i) % ring.size).toInt()] }
 			val closed = finished && !process.isAlive && from + size == written
-			jsonReply(TerminalOutput(Base64.getEncoder().encodeToString(data), from + size, closed,
-				if (closed) process.exitValue() else null, from > offset))
+			TerminalOutput(Base64.getEncoder().encodeToString(data), from + size, closed,
+				if (closed) process.exitValue() else null, from > offset)
+		}
+
+		override fun read(offset: Long) = jsonReply(snapshot(offset))
+
+		suspend fun events(output: ByteWriteChannel, start: Long, expired: () -> Boolean) {
+			val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(STREAM_DURATION_MS)
+			var offset = start
+			output.writeStringUtf8(": connected\n\n")
+			output.flush()
+			while (true) {
+				if (expired()) {
+					output.writeStringUtf8("event: expired\ndata:\n\n")
+					break
+				}
+				val remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+				if (remaining <= 0) {
+					output.writeStringUtf8("event: renew\ndata:\n\n")
+					break
+				}
+				val revision = changes.value
+				val result = snapshot(offset)
+				if (result.data.isNotEmpty() || result.closed || result.dropped) {
+					output.writeStringUtf8("data: " + TERMINAL_GSON.toJson(result) + "\n\n")
+					output.flush()
+					offset = result.offset
+					if (result.closed) return
+				} else if (withTimeoutOrNull(minOf(remaining, HEARTBEAT_MS)) { changes.first { it != revision } } == null &&
+					remaining > HEARTBEAT_MS) {
+					output.writeStringUtf8(": heartbeat\n\n")
+					output.flush()
+				}
+			}
+			output.flush()
 		}
 
 		private fun frame(op: Int, bytes: ByteArray): ShellReply {

@@ -43,7 +43,7 @@ def signal_group(group, signum):
     if group is not None and group > 1 and group != os.getpgrp():
         try:
             os.killpg(group, signum)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
 
 

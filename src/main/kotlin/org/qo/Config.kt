@@ -57,7 +57,7 @@ class Config {
 		val allowedUids: List<Long> = emptyList(),
 		val remoteToken: String? = null,
 		val pythonExecutable: String = "python3",
-		val executable: String = "/bin/sh",
+		val executable: String = "/bin/bash",
 	)
 
 	@Serializable
