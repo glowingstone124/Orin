@@ -128,6 +128,7 @@ fun main(args: Array<String>) {
 			instanceToken = cfg.instance.token,
 			authConfig = cfg.auth,
 			webUiConfig = cfg.webUi,
+			shellConfig = cfg.shell,
 			casAuthenticator = if (cfg.auth.casEnabled) CasAuthenticator(cfg.auth) else null,
 			jobRepository = jobRepository,
 			testRunRepository = testRunRepository,

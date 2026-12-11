@@ -22,6 +22,8 @@ class Config {
 		val auth: Auth = Auth(),
 		@SerialName("WebUI")
 		val webUi: WebUI = WebUI(),
+		@SerialName("Shell")
+		val shell: Shell = Shell(),
 		@SerialName("Database")
 		val database: Database = Database(),
 		@SerialName("Git")
@@ -47,6 +49,15 @@ class Config {
 		val allowedUsernames: List<String> = emptyList(),
 		val allowInstanceTokenFallback: Boolean = true,
 		val cacheTtlSeconds: Long = 60,
+	)
+
+	@Serializable
+	data class Shell(
+		val enabled: Boolean = false,
+		val allowedUids: List<Long> = emptyList(),
+		val remoteToken: String? = null,
+		val pythonExecutable: String = "python3",
+		val executable: String = "/bin/sh",
 	)
 
 	@Serializable
@@ -100,6 +111,7 @@ class Config {
 		val url: String,
 		val token: String? = null,
 		val instanceToken: String? = null,
+		val shellToken: String? = null,
 	)
 
 	@Serializable

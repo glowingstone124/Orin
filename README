@@ -48,6 +48,9 @@ returns HTTP `429`.
   - `GET /remote/jobs/{jobId}/status` queries status (`QUEUED`, `RUNNING`, `SUCCESS`, `FAILED`) and registered artifacts.
   - `GET /remote/jobs/{jobId}/artifacts/{artifactName}` downloads published binary artifacts.
   - KTS API exposes `orin.remote("NodeB")`, `job.await()`, `job.downloadArtifact(...)`, and `orin.publishArtifact(...)`.
+  - `GET /api/cluster/system` reports the current node and every configured worker. A failed or older worker is reported individually without dropping the other nodes.
+  - Workers serve only their own snapshot at `GET /remote/system`, authenticated with their instance token. Set `instanceToken` in each `[[Remote]]` entry to that worker's token; it is never returned to the browser.
+  - Snapshots include the OS and kernel version, logical CPU count, CPU usage, total and used memory, and aggregate receive/transmit bytes and rates. Rates are deltas between samples; unavailable values (including an initial sample without a previous value) are not reported as zero.
 
 - WebUI Console & Serverless Mode:
   - `Orin-WebUI` can be deployed independently as a serverless SPA (for example `https://orin.qoriginal.vip`) connecting over HTTPS (such as an internal DNS-01 TLS reverse proxy) to each Orin instance.
@@ -173,6 +176,42 @@ so Orin can deduplicate events in the retention window.
   }
 ]
 ```
+
+## Interactive node Shell
+
+Shell is off by default. Enable it only for people trusted to operate the
+Orin service account on the host. It runs a real POSIX PTY and is **not** an
+OS sandbox. It does not run through the pipeline queue. Do not use it to
+change files or services that running pipelines depend on.
+
+On the controller enable Shell and set a separate list of operator CAS UIDs:
+
+```toml
+[Shell]
+enabled = true
+allowedUids = [100000001]
+pythonExecutable = "python3"
+executable = "/bin/sh"
+```
+
+An operator must also pass the existing `[Auth]` CAS allowlist. An instance
+token alone cannot open or operate a terminal from the browser. POSIX nodes
+that host a terminal need Python 3 and an executable absolute Shell path.
+
+For each worker, configure an independent random terminal peer secret of at
+least 32 characters in the worker's `[Shell].remoteToken`, enable Shell there,
+and set the controller's corresponding `[[Remote]].shellToken` and
+`[[Remote]].instanceToken`. The controller forwards terminal requests only to
+configured workers over HTTPS (plain HTTP is limited to loopback tests).
+Worker credentials never reach the browser. Use a different secret per worker.
+
+The cluster console opens a terminal for one selected node at a time. It
+supports real terminal input, Ctrl+C, and resizing. Session ownership is
+validated on every request; the server limits each instance to four sessions,
+keeps at most 256 KiB of output per terminal, and cleans up after five minutes
+without keyboard input, at thirty minutes total, or on explicit disconnect.
+Output polling alone does not keep a session alive. Terminal input and output
+are not written to application logs.
 
 ## Build & Packaging
 

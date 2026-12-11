@@ -32,6 +32,8 @@ import io.ktor.util.AttributeKey
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import org.qo.cluster.JobStatus
+import org.qo.cluster.NodeShells
+import org.qo.cluster.clusterShellRoutes
 import org.qo.logs.SERVICE_LOG_INGEST_PATH
 import org.qo.logs.installServiceLogs
 import org.qo.persistence.ActionRunRecord
@@ -95,6 +97,7 @@ class WebHook(
 		private val instanceToken: String? = null,
 		private val authConfig: Config.Auth = Config.Auth(),
 		private val webUiConfig: Config.WebUI = Config.WebUI(),
+		private val shellConfig: Config.Shell = Config.Shell(),
 		private val casAuthenticator: CasAuthenticator? = null,
 		private val jobRepository: JobRepository? = null,
 		private val testRunRepository: TestRunRepository? = null,
@@ -203,11 +206,16 @@ class WebHook(
 				)
 				finish()
 			}
+			val shells = NodeShells(shellConfig, pipelineService.getRemotes())
+			monitor.subscribe(ApplicationStopped) { shells.close() }
 			val application = this
 			routing {
 				installServiceLogs(application, serviceLogsConfig, logCollectors, expectedInstanceToken)
 				if (onStopped != null) {
 					application.monitor.subscribe(ApplicationStopped) { onStopped.invoke() }
+				}
+				clusterShellRoutes(shells) { call ->
+					(call.attributes.getOrNull(AUTH_PRINCIPAL_KEY) as? RequestPrincipal.CasAdmin)?.principal?.uid
 				}
 				val hasWebUi = Thread.currentThread().contextClassLoader.getResource("web/index.html") != null
 				if (hasWebUi) {
@@ -655,6 +663,15 @@ class WebHook(
 				}
 				get("/api/cluster/nodes/health") {
 					call.respond(HttpStatusCode.OK, gson.toJson(pipelineService.probeRemotes()))
+				}
+				val systemMonitor = org.qo.cluster.NodeSystemMonitor(pipelineService.getRemotes(), clusterConfig.nodeToken)
+				get("/api/cluster/system") {
+					call.response.headers.append(HttpHeaders.CacheControl, "no-store")
+					call.respondText(gson.toJson(systemMonitor.snapshot()), ContentType.Application.Json)
+				}
+				get("/remote/system") {
+					call.response.headers.append(HttpHeaders.CacheControl, "no-store")
+					call.respondText(gson.toJson(systemMonitor.local()), ContentType.Application.Json)
 				}
 					post("/webhook") {
 						handleGithubWebhook(call, cfg)
